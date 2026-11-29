@@ -161,17 +161,45 @@ pub type JobGroupRef = Arc<JobGroup>;
 
 /// A ProcStatus is a value type that encapsulates logic around exited vs stopped vs signaled,
 /// etc. It contains an i32 status, or None if the status should be ignored (e.g. for builtin set).
+///
+/// On Windows the exit code of a native process is a full 32-bit value (a program may exit with
+/// 300, and system-level failures such as Ctrl-C end in 0xC000013A), which does not fit the
+/// POSIX-style encoding in the `i32`. There the raw code is kept in a separate field.
 #[derive(Default, Debug, Copy, Clone)]
-pub struct ProcStatus(Option<i32>);
+pub struct ProcStatus {
+    /// POSIX-style status (never set on Windows when `raw_exit` is).
+    status: Option<i32>,
+    /// Windows: the process's immediate exit code, if that is what this status describes.
+    #[cfg(windows)]
+    raw_exit: Option<u32>,
+}
 
 impl ProcStatus {
+    #[cfg(not(windows))]
     fn new(status: Option<i32>) -> Self {
-        ProcStatus(status)
+        ProcStatus { status }
+    }
+
+    #[cfg(windows)]
+    fn new(status: Option<i32>) -> Self {
+        ProcStatus {
+            status,
+            raw_exit: None,
+        }
+    }
+
+    /// Construct from the immediate exit code of a native Windows process.
+    #[cfg(windows)]
+    fn new_raw_exit(code: u32) -> Self {
+        ProcStatus {
+            status: None,
+            raw_exit: Some(code),
+        }
     }
 
     /// Returns the raw `i32` status value, or 0 if empty.
     fn status(&self) -> i32 {
-        self.0.unwrap_or(0)
+        self.status.unwrap_or(0)
     }
 
     /// Encode a return value `ret` and signal `sig` into a status value like waitpid() does.
@@ -197,7 +225,16 @@ impl ProcStatus {
     /// If `empty` is `true` then there is no actual status to report (e.g. background or variable
     /// assignment).
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.status.is_none() && {
+            #[cfg(windows)]
+            {
+                self.raw_exit.is_none()
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
+        }
     }
 
     /// Construct from a status returned from a waitpid call.
@@ -213,17 +250,26 @@ impl ProcStatus {
             or invalid builtin exit code!"
         );
 
-        #[cfg(not(windows))]
-        const {
-            let _zerocode = ProcStatus::w_exitcode(0, 0);
-            assert!(
-                WIFEXITED(_zerocode),
-                "Synthetic exit status not reported as exited"
-            );
+        #[cfg(windows)]
+        {
+            // Windows exit codes are 32-bit and have no signal encoding, so keep the raw value.
+            // Everything with an exit code counts as a normal exit there (see `normal_exited`).
+            ProcStatus::new_raw_exit(ret as u32)
         }
 
-        assert!(ret < 256);
-        ProcStatus::new(Some(Self::w_exitcode(ret, 0 /* sig */)))
+        #[cfg(not(windows))]
+        {
+            const {
+                let _zerocode = ProcStatus::w_exitcode(0, 0);
+                assert!(
+                    WIFEXITED(_zerocode),
+                    "Synthetic exit status not reported as exited"
+                );
+            }
+
+            assert!(ret < 256);
+            ProcStatus::new(Some(Self::w_exitcode(ret, 0 /* sig */)))
+        }
     }
 
     /// Construct directly from a signal.
@@ -264,8 +310,9 @@ impl ProcStatus {
     pub fn normal_exited(&self) -> bool {
         #[cfg(windows)]
         {
-            // Everything with a status exited with a code; see `w_exitcode`.
-            self.0.is_some_and(|s| s & 0x7f == 0)
+            // Windows has no signal-exit encoding: a status either carries an exit code or is
+            // empty.
+            self.raw_exit.is_some() || self.status.is_some()
         }
         #[cfg(not(windows))]
         {
@@ -311,21 +358,29 @@ impl ProcStatus {
     }
 
     /// Return the exit code, given that we normal exited.
+    #[cfg(not(windows))]
     pub fn exit_code(&self) -> u8 {
         assert!(self.normal_exited(), "Process is not normal exited");
-        #[cfg(windows)]
-        {
-            u8::try_from((self.status() >> 8) & 0xff).unwrap()
-        }
-        #[cfg(not(windows))]
-        {
-            u8::try_from(WEXITSTATUS(self.status())).unwrap()
+        u8::try_from(WEXITSTATUS(self.status())).unwrap()
+    }
+
+    /// Return the exit code, given that we normal exited.
+    ///
+    /// Windows exit codes are 32-bit; this returns the full value (0xC000013A for a Ctrl-C
+    /// termination, for example). It is only ever called after `normal_exited()`, which holds for
+    /// every status that carries an exit code.
+    #[cfg(windows)]
+    pub fn exit_code(&self) -> u32 {
+        assert!(self.normal_exited(), "Process is not normal exited");
+        match self.raw_exit {
+            Some(code) => code,
+            None => (self.status() >> 8) as u32,
         }
     }
 
     /// Return if this status represents success.
     pub fn is_success(&self) -> bool {
-        self.normal_exited() && i32::from(self.exit_code()) == EXIT_SUCCESS
+        self.normal_exited() && self.exit_code() as i32 == EXIT_SUCCESS
     }
 
     /// Return the value appropriate to populate $status.
@@ -333,7 +388,7 @@ impl ProcStatus {
         if self.signal_exited() {
             128 + self.signal_code()
         } else if self.normal_exited() {
-            i32::from(self.exit_code())
+            self.exit_code() as i32
         } else if self.stopped() {
             128 + self.stop_signal()
         } else {
@@ -1469,8 +1524,15 @@ fn process_mark_finished_children(
     if has_external && block_ok {
         let _ = native_child_signalled(10);
     }
+    // A console event (Ctrl-C) may have been recorded by the control handler thread without
+    // having been forwarded to the topic monitor yet; do that now, on this thread.
+    #[cfg(windows)]
+    crate::signal::signal_dispatch_pending();
 
     // Now check for changes, optionally waiting.
+    // On Windows there is no SIGCHLD, and when a native child is running the wait above already
+    // provided the delay, so the topic check must not block (otherwise every reaping round would
+    // sleep again on a signal that never comes).
     #[cfg(windows)]
     let topic_block_ok = block_ok && !has_external;
     #[cfg(not(windows))]
@@ -1579,7 +1641,7 @@ fn process_mark_finished_children(
                     continue;
                 };
                 take_native_child(pid);
-                let status = ProcStatus::from_exit_code(code as i32);
+                let status = ProcStatus::new_raw_exit(code);
                 handle_child_status(j, proc, status);
                 flogf!(
                     proc_reap_external,

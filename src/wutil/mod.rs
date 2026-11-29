@@ -233,7 +233,7 @@ pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
 
     let native = fish_widestring::wcs2osstring(&fish_sys::path::to_native(&path));
     let real_path = if let Ok(result) = canonicalize(&native) {
-        result
+        strip_verbatim_prefix(result)
     } else {
         // Check if everything up to the last path component is valid.
         match path.chars().rposition(|c| c == '/') {
@@ -242,9 +242,9 @@ pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
                 return Ok(path);
             }
             Some(idx) => {
-                let parent = canonicalize(fish_widestring::wcs2osstring(
+                let parent = strip_verbatim_prefix(canonicalize(fish_widestring::wcs2osstring(
                     &fish_sys::path::to_native(path.slice_to(idx)),
-                ))?;
+                ))?);
                 let mut real_path = fish_sys::path::from_native(&osstr2wcstring(parent));
                 if !real_path.ends_with('/') {
                     real_path.push('/');
@@ -254,7 +254,7 @@ pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
             }
             None => {
                 // If there is no "/", this is a file in $PWD, so give the realpath to that.
-                let base = canonicalize(".")?;
+                let base = strip_verbatim_prefix(canonicalize(".")?);
                 let mut real_path = fish_sys::path::from_native(&osstr2wcstring(base));
                 if !real_path.ends_with('/') {
                     real_path.push('/');
@@ -266,6 +266,25 @@ pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
     };
 
     Ok(fish_sys::path::from_native(&osstr2wcstring(real_path)))
+}
+
+/// Strip the `\\?\` ("verbatim") prefix that `std::fs::canonicalize` adds on Windows, as well as
+/// the `\\?\UNC\` prefix for network paths. Those spellings cannot be used as command names,
+/// and they have no drive letter for [`fish_sys::path::from_native`] to translate.
+///
+/// On Unix this is the identity.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    let wide = fish_widestring::osstr2wcstring(path.as_os_str());
+    if let Some(rest) = wide.strip_prefix(L!("\\\\?\\UNC\\")) {
+        let mut unc = WString::from(L!("\\\\"));
+        unc.push_utfstr(rest);
+        return std::path::PathBuf::from(fish_widestring::wcs2osstring(&unc));
+    }
+    if let Some(rest) = wide.strip_prefix(L!("\\\\?\\")) {
+        return std::path::PathBuf::from(fish_widestring::wcs2osstring(rest));
+    }
+    path
 }
 
 /// Given an input path, "normalize" it:

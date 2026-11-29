@@ -1,0 +1,51 @@
+# Windows 移植 TODO
+
+分支 `windows-p0-tier1`。按优先级排列；已完成项列在末尾便于对照。
+
+## P2 交互（需要真机验证）
+
+- [ ] raw 输入 / VT 序列、窗口尺寸变化（`console_size` 已有，尺寸变更事件未接）。
+- [ ] 行编辑、补全、高亮在 conhost / Windows Terminal 下的回归。
+- [ ] **Ctrl-C 实机验收**：控制台事件已接线（见下），但 Wine 无法投递控制台事件
+      （`GenerateConsoleCtrlEvent` 返回 error 12，`wineconsole --backend=curses` 退出码 2），
+      必须在真机的 conhost / Windows Terminal 里运行 `ping.exe -n 20 127.0.0.1` 时按 Ctrl-C，
+      确认作业被中止、fish 继续接受输入。
+- [ ] 交互式作业控制（真正的 `bg`/`fg` 挂起恢复），目前 `bg` 在非交互下按 upstream 报错。
+
+## 杂项平台化
+
+- [ ] `src/timer.rs`：用 `GetProcessTimes()` 填 CPU 时间（`HAVE_PROC_STAT` 目前为 false，`jobs` 无 CPU 列）。
+- [ ] `src/fs.rs`：`LockFileEx`/`UnlockFileEx` 替代 `fcntl` 锁（历史文件并发，目录句柄加锁）。
+      fish 用对目录 fd 的 `flock` 串行化历史写入；Windows 需改用独立锁文件 + `LockFileEx`（`fs.rs` 目前为空实现）。
+- [ ] `src/locale.rs`：`GetLocaleInfoEx(LOCALE_SDECIMAL)` 填小数分隔符。
+- [ ] `src/history/history.rs`：时间戳格式化（无 strftime/localtime_r）。
+- [ ] `src/path.rs`：目录「远程/网络」判定（锁粒度），Windows 下可先恒 false。
+
+## 已完成（2026-11-30）
+
+### P4 控制台事件（Ctrl-C）
+
+- `fish_sys::windows::console`：`set_handler` / `remove_handler`（`SetConsoleCtrlHandler`），
+  外加一条**非继承**的唤醒管道 `wake()` / `wake_reader()` / `wake_available()` / `drain_wake()`。
+- `src/signal.rs` 的 `console_bridge` 回调只做原子写（`CANCELLATION_SIGNAL` / `CANCEL_PENDING`）+ `console::wake()`；
+  **绝不在 handler 线程里 `post()`**——Windows 的 Pipes 信号量按阻塞写，管道满会把进程挂死。
+- 主线程 `signal_dispatch_pending()` 排空唤醒管道后才 `Topic::SigHupIntTerm`；
+  挂在三处：`SigChecker::check/wait`、`proc.rs` 的回收循环、`fd_readable_set` 的读等待切片。
+- `signal_reset_handlers()` 卸载回调。
+
+### 退出码 ≥ 256
+
+- `ProcStatus` 加 Windows 专用 `raw_exit: Option<u32>`；`from_exit_code` 不再 `assert!(ret < 256)`。
+- `exit_code()` 在 Windows 返回 `u32` 原始码；`normal_exited()` 对原始码恒真；`status_value()` 返回原值。
+- 已验收：`cmd.exe /c "exit 300"` → `$status = 300`，`or`/`and`/`not` 行为正常。
+- 待办：把 `0xC000013A` 展示为「被 SIGINT 杀死」（`jobs` / `$status` 仍显示十进制 3221225786）。
+
+### 路径 / 杂项
+
+- `\\?\` 逐字前缀修正：`std::fs::canonicalize` 回吐 `\\?\Z:\...`，导致 `status fish-path` 与嵌套 fish 失败；
+  `wrealpath` 的 `strip_verbatim_prefix` 与 `resolve_executable` 的 canonicalize 双重去掉。
+- `EEXIST` 进 `fish_sys::Error`（`ERROR_FILE_EXISTS` / `ERROR_ALREADY_EXISTS`），
+  `>?` / `>>?`（noclobber）正确报「already exists」。
+- `wait`（裸 / 带 pid / `--on-process-exit`）、`exec`（spawn + wait + exit）、`ulimit -n`（`_setmaxstdio`）、
+  `fg`、`disown`、`jobs`；`/dev/null` → `NUL`；管道非阻塞读；PATH 分隔符。
+- 非交互 `bg` 的「不受作业控制」报错与 upstream 一致，不是缺陷；`kill` 内建在 Windows 未定义。

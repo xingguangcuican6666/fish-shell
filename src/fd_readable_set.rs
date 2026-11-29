@@ -295,13 +295,33 @@ impl FdReadableSet {
             Timeout::Forever => None,
             Timeout::Duration(d) => Some(d),
         };
-        // First, block on whichever fd is registered first.
+        // First, block on whichever fd is registered first. Windows console events (Ctrl-C) are
+        // delivered on a separate thread and only reach the topic monitor when the main thread
+        // dispatches them, so wait in slices and give the handler a chance to run.
         let first = self.fds[0];
-        let first_ready = match deadline {
-            None => fish_sys::wait_readable(first, u32::MAX).unwrap_or(false),
-            Some(d) => {
-                let ms = d.as_millis().min(u32::MAX as u128 - 1) as u32;
-                fish_sys::wait_readable(first, ms).unwrap_or(false)
+        let mut remaining = deadline.map(|d| d.as_millis());
+        let first_ready = loop {
+            let slice = match remaining {
+                None => u32::MAX,
+                Some(ms) => ms.min(50).min(u32::MAX as u128 - 1) as u32,
+            };
+            let start = std::time::Instant::now();
+            if fish_sys::wait_readable(first, slice).unwrap_or(false) {
+                break true;
+            }
+            if crate::signal::signal_dispatch_pending() {
+                // Cancelled: report "nothing readable" and let the caller check its checker.
+                break false;
+            }
+            match &mut remaining {
+                None => {}
+                Some(ms) => {
+                    let elapsed = start.elapsed().as_millis();
+                    if *ms <= elapsed {
+                        break false;
+                    }
+                    *ms -= elapsed;
+                }
             }
         };
         if !first_ready {

@@ -34,12 +34,9 @@ fn is_eintr(err: &WinError) -> bool {
 fn is_eexist(err: &nix::Error) -> bool {
     *err == nix::Error::EEXIST
 }
-/// `fish_sys::Error` has no `EEXIST` variant yet; `noclobber` cannot currently be detected on
-/// Windows.
-/// TODO(windows-port): add `EEXIST` to `fish_sys::Error`.
 #[cfg(windows)]
-fn is_eexist(_err: &WinError) -> bool {
-    false
+fn is_eexist(err: &WinError) -> bool {
+    *err == WinError::EEXIST
 }
 #[cfg(windows)]
 use fish_sys::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};

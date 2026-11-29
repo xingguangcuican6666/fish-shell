@@ -17,8 +17,9 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND,
-        ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_EXISTS,
+        ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_NOT_CONNECTED,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
@@ -50,6 +51,8 @@ pub enum Error {
     ENOENT,
     /// Access (read/write/execute) was denied.
     EACCES,
+    /// Creating a file that already exists (`O_CREAT | O_EXCL`, `noclobber`).
+    EEXIST,
     /// Any other failure.
     Other,
 }
@@ -176,6 +179,7 @@ impl std::fmt::Display for Error {
             Error::ENOEXEC => "Exec format error",
             Error::ENOENT => "No such file or directory",
             Error::EACCES => "Permission denied",
+            Error::EEXIST => "File exists",
             Error::Other => "Other error",
         };
         f.write_str(msg)
@@ -194,6 +198,7 @@ impl From<Error> for std::io::Error {
             Error::ENOEXEC => std::io::ErrorKind::NotFound,
             Error::ENOENT => std::io::ErrorKind::NotFound,
             Error::EACCES => std::io::ErrorKind::PermissionDenied,
+            Error::EEXIST => std::io::ErrorKind::AlreadyExists,
             Error::Other => std::io::ErrorKind::Other,
         };
         std::io::Error::new(kind, err)
@@ -206,6 +211,8 @@ impl Error {
         match code {
             ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Error::EWOULDBLOCK,
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Error::ENOENT,
+            ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => Error::EEXIST,
+            ERROR_ACCESS_DENIED => Error::EACCES,
             _ => Error::Other,
         }
     }
@@ -369,7 +376,11 @@ pub fn open(path: &wstr, flags: OFlag, _mode: Mode) -> Result<i32> {
         open_options(flags)
             .open(fish_widestring::wcs2osstring(&native))
             .map(|f| f.into_raw_handle() as HANDLE)
-            .map_err(|_| Error::Other)
+            .map_err(|err| match err.raw_os_error() {
+                // `std` reports the Win32 error code directly on Windows.
+                Some(code) => Error::from_win32(code as u32),
+                None => Error::Other,
+            })
     };
     let handle = result?;
     alloc_fd(handle, true)
@@ -1164,6 +1175,14 @@ pub fn resolve_executable(native: &wstr) -> Option<WString> {
             .map(|md| md.is_file())
             .unwrap_or(false)
     };
+    // `std::env::current_exe` yields a `\\?\`-prefixed (verbatim) UNC path; those cannot be
+    // passed to `CreateProcessW` as an image path, so normalize before comparing.
+    let native = ::std::path::Path::new(&fish_widestring::wcs2osstring(&native))
+        .canonicalize()
+        .ok()
+        .map(|p| fish_widestring::osstr2wcstring(p.as_os_str()))
+        .unwrap_or_else(|| native.to_owned());
+    let native: &wstr = native.as_ref();
     if exists(&native.to_owned()) {
         return Some(native.to_owned());
     }
@@ -1463,4 +1482,147 @@ pub fn spawn(options: SpawnOptions) -> Result<Child> {
         }
     }
     Ok(child)
+}
+
+/// Interaction with the console (Ctrl-C / Ctrl-Break handling).
+///
+/// Windows delivers these as "console control events" to a callback that is run on a *separate
+/// thread* created by the system. That thread can be preempted at any point, so a callback must
+/// only perform wait-free work; in particular it must not lock anything that normal code holds.
+pub mod console {
+    use super::{Error, Result};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Console::{PHANDLER_ROUTINE, SetConsoleCtrlHandler};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    /// `CTRL_C_EVENT`: Ctrl-C was pressed, or Ctrl-Break was sent by another console process.
+    pub use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
+    pub use windows_sys::Win32::System::Console::CTRL_C_EVENT;
+    /// `CTRL_CLOSE_EVENT`: the console window is closing.
+    pub use windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT;
+
+    /// `BOOL` as used by the Win32 API (a plain `i32`, not Rust's `bool`).
+    pub type BOOL = i32;
+
+    /// The single installed handler. Must not capture anything (it is a plain `fn`).
+    static HANDLERS: std::sync::Mutex<Vec<PHANDLER_ROUTINE>> = std::sync::Mutex::new(Vec::new());
+
+    /// The write end of the wake pipe, as seen from the handler thread. `usize::MAX` when unset.
+    static WAKE_HANDLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// The read end of the wake pipe (owned by fish, never inherited by children).
+    static WAKE_READ: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+    const NO_HANDLE: usize = usize::MAX;
+
+    /// Install `bridge` as the console control handler. The wake pipe is created on first use.
+    ///
+    /// Returns an error only if the pipe cannot be created; a failure to install the handler
+    /// itself is not fatal (fish then simply never sees Ctrl-C).
+    pub fn set_handler(bridge: PHANDLER_ROUTINE) -> Result<()> {
+        let mut read = WAKE_READ.lock().unwrap();
+        if read.is_none() {
+            // Both ends non-inheritable: children must not hold the write end open, or fish can
+            // never observe the pipe as closed.
+            let mut r: HANDLE = std::ptr::null_mut();
+            let mut w: HANDLE = std::ptr::null_mut();
+            let mut sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                    as u32,
+                lpSecurityDescriptor: std::ptr::null_mut(),
+                bInheritHandle: 0,
+            };
+            let ok = unsafe { CreatePipe(&mut r, &mut w, &mut sa, 0) };
+            if ok == 0 || r.is_null() || w.is_null() {
+                return Err(Error::last_os_error());
+            }
+            WAKE_HANDLE.store(w as usize, Ordering::Relaxed);
+            *read = Some(r as usize);
+        }
+        drop(read);
+
+        let mut handlers = HANDLERS.lock().unwrap();
+        let ok = unsafe { SetConsoleCtrlHandler(bridge, 1) };
+        if ok != 0 {
+            handlers.push(bridge);
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    /// Uninstall a previously installed handler.
+    pub fn remove_handler(handler: PHANDLER_ROUTINE) {
+        unsafe {
+            SetConsoleCtrlHandler(handler, 0);
+        }
+        // fish installs a single handler at a time, so clearing the list is enough (comparing
+        // function pointers is not reliable).
+        HANDLERS.lock().unwrap().clear();
+    }
+
+    /// Write one byte into the wake pipe. Called from the console control handler thread.
+    ///
+    /// This is deliberately infallible: if the pipe is full (a burst of Ctrl-C presses) or the
+    /// console is gone, dropping a wakeup is harmless because the main loop also polls the
+    /// cancellation flag.
+    pub fn wake() {
+        let handle = WAKE_HANDLE.load(Ordering::Relaxed);
+        if handle == NO_HANDLE {
+            return;
+        }
+        let mut written = 0u32;
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::WriteFile(
+                handle as HANDLE,
+                [0u8].as_ptr(),
+                1,
+                &mut written,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// The read end of the wake pipe. Always valid after a successful [`set_handler`].
+    pub fn wake_reader() -> Option<HANDLE> {
+        WAKE_READ.lock().unwrap().map(|h| h as HANDLE)
+    }
+
+    /// How many bytes are waiting in the wake pipe (0 when empty or when the pipe is gone).
+    pub fn wake_available() -> u32 {
+        let Some(reader) = wake_reader() else {
+            return 0;
+        };
+        let mut avail = 0u32;
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                reader,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 { 0 } else { avail }
+    }
+
+    /// Remove up to `buf.len()` bytes from the wake pipe. Returns how many were read.
+    pub fn drain_wake(buf: &mut [u8]) -> usize {
+        let Some(reader) = wake_reader() else {
+            return 0;
+        };
+        let mut read = 0u32;
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReadFile(
+                reader,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 { 0 } else { read as usize }
+    }
 }

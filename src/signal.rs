@@ -621,11 +621,13 @@ const SIGNAL_TABLE : &[LookupEntry] = &[
 /// module provides the same public API surface (so the rest of fish compiles) with the following
 /// semantics:
 ///
-/// - Cancellation (Ctrl-C) is tracked with an [`AtomicBool`]. Nothing sets it yet; a future
-///   `SetConsoleCtrlHandler` implementation (see `doc_internal/windows-port.md`, section 5) will
-///   set it on `CTRL_C_EVENT` / `CTRL_BREAK_EVENT`. TODO(windows-port).
-/// - Signal handlers cannot be installed, so all `signal_set_*` / `signal_handle` /
-///   `signal_reset_handlers` / `signal_unblock_all` calls are no-ops.
+/// - Cancellation (Ctrl-C / Ctrl-Break) is tracked with atomics, set from a
+///   `SetConsoleCtrlHandler` callback ([`windows::console_bridge`]). The callback also pokes a
+///   wake pipe; the main thread drains it in [`windows::signal_dispatch_pending`] and posts
+///   `Topic::SigHupIntTerm` there, because posting from the handler thread may block on the
+///   topic monitor's semaphore pipe.
+/// - Signal handlers cannot be installed for individual signals, so `signal_handle` /
+///   `signal_unblock_all` and the bookkeeping in `signal_reset_handlers` are no-ops.
 /// - Signal names are still parsed and formatted, since fish scripts may refer to signal names
 ///   (e.g. `kill -TERM`, `$status` for killed jobs). Windows itself has no signal *numbers*, so we
 ///   synthesize a table from the names only.
@@ -673,21 +675,83 @@ mod windows {
         }
     }
 
-    /// Mark a cancellation as pending (called by the not-yet-existing console ctrl handler).
-    /// TODO(windows-port): currently unused; will be hooked up to `SetConsoleCtrlHandler`.
-    #[allow(dead_code)]
+    /// Whether the console control handler is currently installed.
+    static CTRL_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// The `SetConsoleCtrlHandler` callback.
+    ///
+    /// It runs on a thread created by the console, which may preempt the main thread at any
+    /// instruction. Only wait-free work is allowed here: set the cancellation flag and poke the
+    /// wake pipe. `Topic` posting happens later, on the main thread, in
+    /// [`signal_dispatch_pending`].
+    unsafe extern "system" fn console_bridge(ctrl_type: u32) -> fish_sys::windows::console::BOOL {
+        use fish_sys::windows::console;
+        match ctrl_type {
+            console::CTRL_C_EVENT | console::CTRL_BREAK_EVENT => {}
+            _ => return 0, // Let Windows do its default (terminate) for close/logoff/shutdown.
+        }
+        // Memory-order: the main thread reads these with Relaxed as well; the wake pipe write
+        // is what actually orders the handoff.
+        CANCELLATION_SIGNAL.store(SIGINT, Ordering::Relaxed);
+        CANCEL_PENDING.store(true, Ordering::Relaxed);
+        console::wake();
+        1 // Handled: keep fish (and the job it is waiting for) alive.
+    }
+
+    /// Install the console control handler if it is not installed yet.
+    fn install_console_handler() {
+        if CTRL_HANDLER_INSTALLED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Err(err) = fish_sys::windows::console::set_handler(Some(console_bridge)) {
+            CTRL_HANDLER_INSTALLED.store(false, Ordering::Relaxed);
+            crate::flogf!(
+                warning,
+                "Failed to install console control handler: %s",
+                err
+            );
+        }
+    }
+
+    /// Drain any Ctrl-C wakeups and post the topic from the *main* thread.
+    ///
+    /// Returns whether a cancellation was observed. Callers should call this in their polling
+    /// loops when they would otherwise block for a long time (the `read` builtin, `wait`, the
+    /// reader's input loop).
+    pub fn signal_dispatch_pending() -> bool {
+        use fish_sys::windows::console;
+        let mut cancelled = signal_check_cancel() != 0;
+        if console::wake_available() > 0 {
+            // Consume the bytes so the next check reports empty.
+            let mut buf = [0u8; 64];
+            console::drain_wake(&mut buf);
+            if CANCEL_PENDING.load(Ordering::Relaxed) {
+                // Now that we are on a normal thread, tell the topic monitor.
+                crate::topic_monitor::principal().post(Topic::SigHupIntTerm);
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+
+    /// Mark a cancellation as pending. Only used by the console handler thread.
     pub(crate) fn signal_set_cancel_pending() {
         CANCELLATION_SIGNAL.store(SIGINT, Ordering::Relaxed);
         CANCEL_PENDING.store(true, Ordering::Relaxed);
     }
 
-    /// No-op on Windows: there is no `sigaction` equivalent for the signals fish cares about.
+    /// Uninstall the console control handler.
     pub fn signal_reset_handlers() {
+        if CTRL_HANDLER_INSTALLED.swap(false, Ordering::Relaxed) {
+            fish_sys::windows::console::remove_handler(Some(console_bridge));
+        }
         HANDLERS_SET.store(false, Ordering::Relaxed);
     }
 
-    /// No-op on Windows.
+    /// Install the console control handler. Windows has no per-signal handlers, so this is the
+    /// only thing there is to do.
     pub fn signal_set_handlers(_interactive: bool) {
+        install_console_handler();
         HANDLERS_SET.store(true, Ordering::Relaxed);
     }
 
@@ -725,11 +789,14 @@ mod windows {
         /// Check if a sigint has been delivered since the last call to check(), or since the detector
         /// was created.
         pub fn check(&mut self) -> bool {
+            // Move any console-event Ctrl-C onto the topic monitor before looking at it, so the
+            // generation comparison below sees it.
+            let cancelled = signal_dispatch_pending();
             let tm = crate::topic_monitor::principal();
             let r#gen = tm.generation_for_topic(self.topic);
             let changed = self.r#gen != r#gen;
             self.r#gen = r#gen;
-            changed || signal_check_cancel() != 0
+            changed || cancelled
         }
 
         /// Wait until a sigint is delivered.
@@ -737,7 +804,12 @@ mod windows {
             let tm = crate::topic_monitor::principal();
             let mut gens = GenerationsList::invalid();
             gens.set(self.topic, self.r#gen);
+            if signal_dispatch_pending() {
+                return;
+            }
             tm.check(&mut gens, true /* wait */);
+            // The wake pipe may have fired while we were blocked.
+            signal_dispatch_pending();
         }
     }
 

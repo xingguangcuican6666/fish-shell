@@ -68,10 +68,19 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 | 命令查找 | 完整 PATHEXT：`.exe` `.com` `.bat` `.cmd`；命令名不区分大小写 |
 | `.bat` / `.cmd` | 经 `cmd.exe /c` 启动 |
 | shebang 文本 | 解析 shebang 后用解释器启动；无 shebang 的可执行文本按现状处理 |
-| 退出状态 | 使用进程退出码；被信号"杀死"的语义映射为特定退出码（如 `128+N` 近似） |
-| 进程组 | 每个 job 对应一个 Windows **Job Object**，用于整组终止 |
-| 作业控制 | `jobs`/`fg`/`bg`/`disown`/`wait` 尽量保留；没有 tty 前台的严格语义 |
-| ulimit 等 Unix 专属内建 | 降级为 no-op 或返回固定值 |
+| 退出状态 | 32 位原始退出码（`ProcStatus` 的 Windows 专用 `raw_exit` 字段），`$status` 保留完整值 |
+| 进程组 | 每个 job 对应一个 Windows **Job Object**，用于整组终止（尚未接入） |
+| 作业控制 | `jobs`/`fg`/`disown`/`wait` 已可用；没有 tty 前台的严格语义，交互式 `bg` 暂不支持 |
+| ulimit 等 Unix 专属内建 | `ulimit -n` 走 `_setmaxstdio`；其余降级为 no-op 或固定值 |
+
+**已落地（分支 `windows-p0-tier1`）**：
+
+- `exec` 内建：`CreateProcessW` spawn + 等待 + `ExitProcess` 透传退出码。
+- 管道非阻塞读：`PeekNamedPipe` 探测后再 `ReadFile`，避免读完端后阻塞。
+- `wait`：裸调用、带 pid、`--on-process-exit` 均可；注意 upstream 语义本身不回显退出状态。
+- 退出码不再被 `assert!(ret < 256)` 截断；`or`/`and`/`not` 对 ≥256 的码行为正确。
+- 子进程回收循环里每轮调用 `signal_dispatch_pending()`，把控制台事件转成 topic。
+
 
 ## 5. 终端模型
 
@@ -80,8 +89,16 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 - 输出：fish 现有的 `Outputter` 本来就是字节流，直接写入标准输出；要求终端支持 VT 序列（Windows Terminal 默认支持，conhost 需开启 VT 处理）。
 - 输入：`SetConsoleMode` 开启 `ENABLE_VIRTUAL_TERMINAL_INPUT`，让控制台把按键编码成 VT 序列，现有 escape 解码器可直接复用。
 - 终端尺寸：`GetConsoleScreenBufferInfo`；`SIGWINCH` 等价物用 `WaitForMultipleObjects` 监听控制台输入句柄 + 轮询尺寸变化。
-- 信号：`SetConsoleCtrlHandler` 接收 `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` / `CTRL_CLOSE_EVENT`；`SIGWINCH` 由尺寸轮询产生；`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGUSR*` 直接忽略。
+- 信号：`SetConsoleCtrlHandler` 接收 `CTRL_C_EVENT` / `CTRL_BREAK_EVENT`；`SIGWINCH` 由尺寸轮询产生；`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGUSR*` 直接忽略。`CTRL_CLOSE_EVENT` 暂不特殊处理。
 - 交互式外部程序（vim、ssh 等）第一版走管道，后续版本可选启用 ConPTY。
+
+**控制台事件接线（已落地）**：`fish_sys::windows::console` 封装 `SetConsoleCtrlHandler` 与一条非继承唤醒管道。
+
+- 回调 `console_bridge` 运行在系统线程，只允许做：置 `CANCELLATION_SIGNAL = SIGINT` / `CANCEL_PENDING = true`，再 `WriteFile` 1 字节到唤醒管道。
+  **禁止在回调里 `topic_monitor::post()`**——Windows 的 Pipes 信号量按阻塞写实现，管道满会永久挂住 handler 线程。
+- 主线程 `signal_dispatch_pending()` 排空唤醒管道后投递 `Topic::SigHupIntTerm`；调用点：`SigChecker::check/wait`、子进程回收循环、`FdReadableSet::check_readable`（Windows 无 `poll()`，读等待按 ≤50ms 切片轮询）。
+- 子进程以完整进程组共享控制台，Ctrl-C 会广播给组内所有进程，因此**不需要** `CREATE_NEW_PROCESS_GROUP`。
+- 真机验收待做：Wine 的 `GenerateConsoleCtrlEvent` 返回 error 12，`wineconsole --backend=curses` 退出码 2，无法在 Wine 中验证 Ctrl-C。
 
 ## 6. 文件与元数据
 
@@ -103,12 +120,14 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| P0 | `fish-sys` 骨架 + PATH/HOME 虚拟化 + 公共 crate 可编译 | `cargo check --target x86_64-pc-windows-gnu` 通过（允许 stub） |
-| P1 | 非交互：`fish -c 'echo hi'`、内建、外部命令、管道/重定向 | wine 下运行基本脚本 |
-| P2 | 交互：VT 输入、行编辑、补全、高亮、Ctrl-C、`$status` | Wine 或真机交互可用 |
+| P0 ✅ | `fish-sys` 骨架 + PATH/HOME 虚拟化 + 公共 crate 可编译 | `cargo check --target x86_64-pc-windows-gnu` 通过（允许 stub） |
+| P1 ✅ | 非交互：`fish -c 'echo hi'`、内建、外部命令、管道/重定向、noclobber、退出码 | wine 下运行基本脚本 |
+| P2 ⏳ | 交互：VT 输入、行编辑、补全、高亮、Ctrl-C、`$status` | 需真机（Wine 无法投递控制台事件） |
 | P3 | 分页器、`fish_config` 相关、终端查询协议 | — |
-| P4 | 后台任务、Job Object、`jobs`/`fg`/`bg`/`wait`/`disown`、控制台事件映射 | — |
+| P4 ◐ | `jobs`/`fg`/`wait`/`disown`、控制台事件映射已完成；Job Object 与交互式 `bg`/`fg` 未接入 | — |
 | P5 | 打包（便携 zip/安装包）、PATH 默认值、文档 | — |
+
+剩余细项见 `doc_internal/windows-port-todo.md`。
 
 ## 9. 已知风险
 
