@@ -54,6 +54,8 @@ pub enum Error {
     EACCES,
     /// Creating a file that already exists (`O_CREAT | O_EXCL`, `noclobber`).
     EEXIST,
+    /// The path names a directory where a file was expected.
+    EISDIR,
     /// A pseudo-fd that is not (or no longer) in the fd table.
     EBADF,
     /// Any other failure.
@@ -183,6 +185,7 @@ impl std::fmt::Display for Error {
             Error::ENOENT => "No such file or directory",
             Error::EACCES => "Permission denied",
             Error::EEXIST => "File exists",
+            Error::EISDIR => "Is a directory",
             Error::EBADF => "Bad file descriptor",
             Error::Other => "Other error",
         };
@@ -203,6 +206,7 @@ impl From<Error> for std::io::Error {
             Error::ENOENT => std::io::ErrorKind::NotFound,
             Error::EACCES => std::io::ErrorKind::PermissionDenied,
             Error::EEXIST => std::io::ErrorKind::AlreadyExists,
+            Error::EISDIR => std::io::ErrorKind::IsADirectory,
             Error::EBADF => std::io::ErrorKind::NotConnected,
             Error::Other => std::io::ErrorKind::Other,
         };
@@ -367,6 +371,11 @@ pub fn open(path: &wstr, flags: OFlag, _mode: Mode) -> Result<i32> {
         path::to_native(path)
     };
     let is_null = is_native_null_path(path);
+    // Opening a directory succeeds at the Win32 level, but writing to it fails later with a
+    // confusing error. POSIX open() reports EISDIR, so do the same here.
+    if !is_null && std::fs::metadata(fish_widestring::wcs2osstring(&native)).is_ok_and(|md| md.is_dir()) {
+        return Err(Error::EISDIR);
+    }
     let result = if is_null {
         // The Windows null device is a character device, not a regular file, and Rust's
         // CreateFile-based `OpenOptions` refuses to open it (CREATE_ALWAYS / OPEN_ALWAYS do not
@@ -721,6 +730,67 @@ pub fn is_pipe(fd: i32) -> bool {
 /// pipes). Callers that drain a pipe expect a short poll instead; see `check_readable`.
 const PIPE_POLL_TIMEOUT_MS: u32 = 10;
 
+/// Outcome of asking a pipe how many bytes are buffered.
+enum PipePeek {
+    /// `n` bytes are buffered (possibly zero).
+    Buffered(u32),
+    /// The writer has gone away; a read would report end-of-file.
+    Eof,
+    /// The handle cannot be peeked (for example a child's stdin pipe opened write-only). Callers
+    /// read directly instead.
+    Unsupported,
+}
+
+/// Ask a pipe how many bytes are buffered, the way `PeekNamedPipe` does.
+///
+/// `PeekNamedPipe` needs read access, while a pipe handle the process inherited may be opened
+/// write-only: Windows checks the access mode even when the caller asks for zero bytes. Wine
+/// reports `ERROR_NOT_SUPPORTED` for such a handle. Either way the caller has to fall back to a
+/// direct read, which returns as soon as data is available and 0 at end-of-file.
+fn peek_pipe(handle: HANDLE) -> PipePeek {
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut avail = 0u32;
+    let ok = unsafe {
+        PeekNamedPipe(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return PipePeek::Buffered(avail);
+    }
+    match Error::last_os_error() {
+        // The writer end is gone (also reported once a closed pipe was drained completely).
+        Error::EWOULDBLOCK | Error::EPIPE => PipePeek::Eof,
+        _ => PipePeek::Unsupported,
+    }
+}
+
+/// Read from `handle` without peeking first. A closed pipe reports end-of-file as 0 bytes.
+fn read_direct(handle: HANDLE, buf: &mut [u8]) -> Result<usize> {
+    let mut read = 0u32;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return Ok(read as usize);
+    }
+    match Error::last_os_error() {
+        Error::EWOULDBLOCK | Error::EPIPE => Ok(0), // treat a closed pipe as EOF
+        err => Err(err),
+    }
+}
+
 /// Drains a pipe: reads whatever is buffered now, or nothing at all.
 ///
 /// Callers that already know data is available (for example after a readability notification)
@@ -734,22 +804,12 @@ pub fn read_nonblocking(fd: i32, buf: &mut [u8]) -> Result<usize> {
         return Err(Error::Other);
     };
     if is_pipe(fd) {
-        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-        let mut avail = 0u32;
-        let ok = unsafe {
-            PeekNamedPipe(
-                handle,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut avail,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
+        let avail = match peek_pipe(handle) {
+            PipePeek::Buffered(avail) => avail,
             // The write end is gone.
-            return Ok(0);
-        }
+            PipePeek::Eof => return Ok(0),
+            PipePeek::Unsupported => return read_direct(handle, buf),
+        };
         if avail == 0 {
             return Err(Error::EWOULDBLOCK);
         }
@@ -789,27 +849,23 @@ pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
     if buf.is_empty() || !is_pipe(fd) {
         return read_nonblocking(fd, buf);
     }
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-    let peek = |avail: &mut u32| unsafe {
-        PeekNamedPipe(
-            handle,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            avail,
-            std::ptr::null_mut(),
-        )
-    };
-    // A writer that has closed its end makes the peek fail; that is EOF once nothing is buffered.
-    // Zero bytes with a live writer means "wait", not EOF.
-    let mut avail = 0u32;
+    // Never ask for more than is available: a pipe read with a larger buffer blocks on Windows
+    // until the buffer is full, which would hang `read_all_available`.
     loop {
-        let peek_ok = peek(&mut avail);
-        if peek_ok == 0 {
-            return Ok(0);
-        }
+        let avail = match peek_pipe(handle) {
+            PipePeek::Buffered(avail) => avail,
+            // The writer has gone away; that is EOF once nothing is buffered.
+            PipePeek::Eof => return Ok(0),
+            // The handle cannot be peeked; a plain read waits for data and reports EOF itself.
+            PipePeek::Unsupported => return read_direct(handle, buf),
+        };
         if avail > 0 {
-            break;
+            let take = (avail as usize).min(buf.len());
+            if take == 0 {
+                // A zero-length ReadFile may block on Wine, so report rather than loop.
+                return Err(Error::EWOULDBLOCK);
+            }
+            return read_direct(handle, &mut buf[..take]);
         }
         match wait_readable(fd, PIPE_POLL_TIMEOUT_MS) {
             Ok(_) => continue,
@@ -820,31 +876,6 @@ pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
             }
             Err(err) => return Err(err),
         }
-    }
-    // Never ask for more than is available: a pipe read with a larger buffer blocks until the
-    // buffer is full, which would hang `read_all_available`.
-    let take = (avail as usize).min(buf.len());
-    if take == 0 {
-        // A zero-length ReadFile may block on Wine, so report rather than loop.
-        return Err(Error::EWOULDBLOCK);
-    }
-    buf = &mut buf[..take];
-    let mut read = 0u32;
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::ReadFile(
-            handle,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok != 0 {
-        return Ok(read as usize);
-    }
-    match Error::last_os_error() {
-        Error::EWOULDBLOCK | Error::EPIPE => Ok(0), // treat a closed pipe as EOF
-        err => Err(err),
     }
 }
 

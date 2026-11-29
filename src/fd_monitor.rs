@@ -129,8 +129,11 @@ impl FdEventSignaller {
                     };
                 }
             } else {
-                // On Windows `read_blocked` is the only read that treats a widowed pipe as EOF.
-                match fish_sys::read_blocked(self.read_fd_raw(), &mut buff) {
+                // Windows reads are emulated with a peek followed by ReadFile, so the blocking
+                // variant would wait for data here - and this runs while the background monitor
+                // holds its lock, deadlocking the next `add()`. Only the nonblocking variant is
+                // safe. A widowed pipe simply reports 0; nothing will be posted again.
+                match fish_sys::read_nonblocking(self.read_fd_raw(), &mut buff) {
                     Ok(amt) => amt > 0,
                     Err(err) => {
                         if !matches!(err, fish_sys::Error::EAGAIN | fish_sys::Error::EWOULDBLOCK)

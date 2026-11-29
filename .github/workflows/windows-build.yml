@@ -1,9 +1,9 @@
 name: Windows build
 
-# Builds the native Windows port (x86_64-pc-windows-msvc) and uploads it as a workflow
+# Builds the native Windows port (x86_64-pc-windows-msvc) and uploads fish.exe as a workflow
 # artifact. Ordinary pushes do NOT trigger this; a pushed tag does, and so does a manual
-# "Run workflow". Builds from a tag additionally attach the archive to a GitHub release
-# created for that tag.
+# "Run workflow" (optionally naming an existing tag). Tag builds additionally attach the
+# archive to the GitHub release of that tag.
 
 on:
   push:
@@ -15,6 +15,11 @@ on:
         description: 'Existing tag to build (empty builds the current ref)'
         required: false
         type: string
+      debug:
+        description: 'Build with the debug profile and extra logging'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -36,6 +41,11 @@ jobs:
             ref="${{ github.ref }}"
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            echo "profile=debug" >> "$GITHUB_OUTPUT"
+          else
+            echo "profile=release" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,15 +53,25 @@ jobs:
           # git_version_gen.sh needs the tag to produce a release version string.
           fetch-depth: 0
 
+      # The repository pins no toolchain; follow the newest stable, which is >= rust-version.
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: windows-msvc
+          key: windows-msvc-${{ steps.ref.outputs.profile }}
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked --bin fish
+        env:
+          PROFILE: ${{ steps.ref.outputs.profile }}
+        run: |
+          if [ "$PROFILE" = "debug" ]; then
+            cargo build --locked --bin fish
+            echo "exe=target/debug/fish.exe" >> "$GITHUB_ENV"
+          else
+            cargo build --release --locked --bin fish
+            echo "exe=target/release/fish.exe" >> "$GITHUB_ENV"
+          fi
 
       - name: Determine the version and archive name
         id: version
@@ -64,16 +84,27 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "archive=fish-$version-windows-x86_64.zip" >> "$GITHUB_OUTPUT"
 
+      - name: Smoke test
+        shell: bash
+        run: |
+          "$exe" --version
+          "$exe" -c 'echo windows-port-ok'
+          "$exe" -c 'echo PWD=$PWD; cd ..; echo PWD2=$PWD; cd /c/windows; echo PWD3=$PWD'
+          "$exe" -c 'echo "echo piped-ok" | source'
+          "$exe" -c 'echo abc | read -a parts; echo parts=$parts'
+          # The full smoke script uses builtins only, so no coreutils are required.
+          "$exe" tests/windows/smoke.fish
+
       - name: Package
         shell: bash
         run: |
-          archive="fish-${{ steps.version.outputs.version }}-windows-x86_64.zip"
+          archive="dist/${{ steps.version.outputs.archive }}"
           mkdir -p dist
-          # Archive from the repository root so the zip keeps the share/ layout.
+          # Archive from the repository root so the zip keeps the share/ layout next to fish.exe.
           if [ -d share ]; then
-            7z a "dist/$archive" ./target/release/fish.exe ./share
+            7z a "$archive" "$exe" ./share
           else
-            7z a "dist/$archive" ./target/release/fish.exe
+            7z a "$archive" "$exe"
           fi
           ls -l dist
 
@@ -82,12 +113,6 @@ jobs:
           name: ${{ steps.version.outputs.archive }}
           path: dist/${{ steps.version.outputs.archive }}
           if-no-files-found: error
-
-      - name: Smoke test
-        shell: bash
-        run: |
-          ./target/release/fish.exe --version
-          ./target/release/fish.exe -c 'echo windows-port-ok'
 
       - name: Attach to the release for this tag
         if: startsWith(github.ref, 'refs/tags/')

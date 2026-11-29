@@ -1131,6 +1131,8 @@ fn native_exec(parser: &mut Parser, job: &Job, block_io: &IoChain) -> bool {
 
     let mut all_ios = block_io.clone();
     if !all_ios.append_from_specs(p.redirection_specs(), &parser.vars().get_pwd_slash()) {
+        // Same as exec_process_in_job: without a status the failure is reported as success.
+        p.status.set(ProcStatus::from_exit_code(EXIT_FAILURE));
         return false;
     }
     let dup2s = dup2_list_resolve_chain(&all_ios);
@@ -1526,6 +1528,12 @@ fn exec_process_in_job(
     if !process_net_io_chain
         .append_from_specs(p.redirection_specs(), &parser.vars().get_pwd_slash())
     {
+        #[cfg(windows)]
+        {
+            if p.is_last_in_job {
+                p.status.set(ProcStatus::from_exit_code(EXIT_FAILURE));
+            }
+        }
         return Err(());
     }
 

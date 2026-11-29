@@ -783,16 +783,27 @@ impl ExecutionContext {
                 }
 
                 if !use_implicit_cd {
-                    return self.handle_command_not_found(
-                        ctx,
-                        if external_cmd.path.is_empty() {
-                            &cmd
-                        } else {
-                            &external_cmd.path
-                        },
-                        statement,
-                        std::io::Error::from(external_cmd.err.unwrap()),
-                    );
+                    // `command foo`: POSIX shells fall back to the builtin when no external `foo`
+                    // exists. On Unix that happens in the child after a failed execve(); Windows
+                    // has no such fallback, so retype the process here - it has to be known before
+                    // the job is put together.
+                    #[cfg(windows)]
+                    if statement.decoration() == StatementDecoration::Command
+                        && builtin_exists(&cmd)
+                    {
+                        process_type = ProcessType::Builtin;
+                    } else {
+                        return self.handle_command_not_found(
+                            ctx,
+                            if external_cmd.path.is_empty() {
+                                &cmd
+                            } else {
+                                &external_cmd.path
+                            },
+                            statement,
+                            std::io::Error::from(external_cmd.err.unwrap()),
+                        );
+                    }
                 }
             }
             path
