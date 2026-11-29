@@ -135,7 +135,23 @@ pub fn perror_io(s: &str, e: &io::Error) {
 /// Wide character version of getcwd().
 pub fn wgetcwd() -> WString {
     match std::env::current_dir() {
-        Ok(cwd) => osstr2wcstring(cwd),
+        Ok(cwd) => {
+            let cwd = osstr2wcstring(cwd);
+            // The process starts in whatever native directory the caller handed us (`Z:\run\...`),
+            // but everything inside fish is expressed against the virtual root (`/z/run/...`).
+            #[cfg(windows)]
+            let cwd = {
+                let cwd = fish_sys::path::from_native(&cwd);
+                if cwd.is_empty() || cwd.char_at(0) != '/' {
+                    let mut out = L!("/").to_owned();
+                    out.push_utfstr(&cwd);
+                    out
+                } else {
+                    cwd
+                }
+            };
+            cwd
+        }
         Err(e) => {
             flog!(error, "std::env::current_dir() failed with error:", e);
             WString::new()

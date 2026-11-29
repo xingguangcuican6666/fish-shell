@@ -708,10 +708,14 @@ where
         for _ in 0..max_attempts {
             // Reopen the tmpfile. This is important because it might have been closed by
             // explicitly dropping it.
+            #[cfg(windows)]
+            let tmp_open_name = wcs2osstring(&fish_sys::path::to_native(tmp_name));
+            #[cfg(not(windows))]
+            let tmp_open_name = wcs2osstring(tmp_name);
             tmp_file = OpenOptions::new()
                 .write(true)
                 .truncate(true)
-                .open(wcs2osstring(tmp_name))?;
+                .open(tmp_open_name)?;
 
             // The file may not exist yet.
             let initial_file_id = match file_id_for_path(path) {
