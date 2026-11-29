@@ -1,6 +1,7 @@
 use crate::prelude::*;
 use crate::proc::{InternalJobId, Pid};
 use std::cell::Cell;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 /// The bits of a job necessary to support 'wait' and '--on-process-exit'.
@@ -21,16 +22,6 @@ pub struct WaitHandle {
 }
 
 impl WaitHandle {
-    #[cfg(windows)]
-    pub fn dummy(pid: Pid) -> WaitHandleRef {
-        Rc::new(WaitHandle {
-            pid,
-            internal_job_id: InternalJobId::default(),
-            base_name: WString::new(),
-            status: Cell::new(None),
-        })
-    }
-
     /// Return true if this wait handle is completed.
     pub fn is_completed(&self) -> bool {
         self.status.get().is_some()
@@ -72,17 +63,14 @@ pub struct WaitHandleStore {
 impl Default for WaitHandleStore {
     /// Construct with the default capacity.
     fn default() -> Self {
-        Self::new_with_capacity(WAIT_HANDLE_STORE_DEFAULT_LIMIT)
+        Self::new_with_capacity(
+            NonZeroUsize::new(WAIT_HANDLE_STORE_DEFAULT_LIMIT).expect("non-zero default"),
+        )
     }
 }
 
 impl WaitHandleStore {
-    pub fn new_with_capacity(capacity: usize) -> Self {
-        // Windows has no Unix job control, so there is nothing to remember; `Default` passes
-        // capacity 0 there and the store reaches its steady state immediately.
-        let capacity = std::num::NonZeroUsize::new(capacity)
-            .or_else(|| std::num::NonZeroUsize::new(1))
-            .unwrap();
+    pub fn new_with_capacity(capacity: NonZeroUsize) -> Self {
         WaitHandleStore {
             cache: lru::LruCache::new(capacity),
         }
@@ -140,7 +128,7 @@ mod tests {
     #[test]
     fn test_wait_handles() {
         let limit: usize = 4;
-        let mut whs = WaitHandleStore::new_with_capacity(limit);
+        let mut whs = WaitHandleStore::new_with_capacity(limit.try_into().unwrap());
         assert_eq!(whs.size(), 0);
 
         fn p(pid: i32) -> Pid {

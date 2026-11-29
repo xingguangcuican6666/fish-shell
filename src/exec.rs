@@ -161,10 +161,14 @@ pub fn exec_job(parser: &mut Parser, job: &Job, block_io: IoChain) -> bool {
         }
         #[cfg(windows)]
         {
-            // Windows cannot replace the process image. Emulating `exec` by spawning a child and
-            // exiting fish is planned (doc_internal/windows-port.md §4); until then, refuse.
-            _ = block_io;
-            flog!(warning, "exec is not yet supported on Windows");
+            // Windows cannot replace the process image, so `exec` is emulated: spawn the command
+            // as a child (no redirects of its own: we inherited the shell's standard handles and
+            // job control restoration takes care of anything the user did), wait for it, then
+            // make fish exit with its status.
+            if native_exec(parser, job, &block_io) {
+                return false;
+            }
+            // The launch failed and reported its own error; fall through to the abort path.
         }
         // In case of an successful exec, this code is not reached.
         let status = if job.flags().negate { 0 } else { 1 };
@@ -1113,6 +1117,73 @@ fn launch_native_process(
             Err(())
         }
     }
+}
+
+/// Emulate `exec` on Windows: spawn the command, wait for it, and hand its status to fish's exit
+/// path. Return true if the command was launched (fish will exit), false if launching failed.
+///
+/// Variable assignments on the `exec` line have already been applied to the parser's variables,
+/// so the child inherits them. Redirections passed to `exec` are applied to the child by this
+/// function; without any, the child inherits the shell's own standard handles.
+#[cfg(windows)]
+fn native_exec(parser: &mut Parser, job: &Job, block_io: &IoChain) -> bool {
+    let p = &job.processes()[0];
+
+    let mut all_ios = block_io.clone();
+    if !all_ios.append_from_specs(p.redirection_specs(), &parser.vars().get_pwd_slash()) {
+        return false;
+    }
+    let dup2s = dup2_list_resolve_chain(&all_ios);
+
+    // The command line and environment block built here must outlive the launch below.
+    let argv: Vec<WString> = p.argv().to_vec();
+    let env = parser.vars().export_pairs();
+    let cwd = Some(fish_sys::path::to_native(&parser.vars().get_pwd_slash()));
+    let program = crate::path::path_to_native_for_exec(&p.actual_cmd);
+
+    let handle_for = |fd: i32| {
+        let target = dup2s.fd_for_target_fd(fd);
+        (target >= 0)
+            .then(|| fish_sys::windows::handle_for_fd(target))
+            .flatten()
+    };
+    let stdin = handle_for(STDIN_FILENO);
+    let stdout = handle_for(STDOUT_FILENO);
+    let stderr = handle_for(STDERR_FILENO);
+
+    // Keep the child out of fish's Job Object: fish is about to be replaced by it, so it must not
+    // be killed along with fish's (foreground) job group. Ctrl-C reaches it through the console
+    // group instead.
+    let options = fish_sys::windows::SpawnOptions {
+        program,
+        args: argv.get(1..).unwrap_or(&[]).to_vec(),
+        cwd,
+        env: Some(env),
+        stdin,
+        stdout,
+        stderr,
+        job: None,
+        console: stdin.is_some_and(|h| {
+            fish_sys::isatty(fish_sys::windows::fd_for_handle(h as usize).unwrap_or(-1))
+        }),
+        ..Default::default()
+    };
+
+    let Ok(child) = fish_sys::windows::spawn(options) else {
+        let message = format!(
+            "fish: Failed to execute command '{}': {}\n",
+            p.actual_cmd,
+            std::io::Error::from(fish_sys::Error::last_os_error())
+        );
+        _ = std::io::stderr().write_all(message.as_bytes());
+        return false;
+    };
+
+    // `exec` has no continuation: the shell goes away as soon as the child is done, reporting the
+    // child's status (`not exec` has already flipped it when the command started).
+    let code = child.wait().min(i32::MAX as u32) as i32;
+    parser.set_last_statuses(Statuses::just(code));
+    std::process::exit(code);
 }
 
 // Given that we are about to execute a function, push a function block and set up the

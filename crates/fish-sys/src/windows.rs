@@ -347,10 +347,76 @@ pub fn pipe() -> Result<(i32, i32)> {
 /// of a newly created file and is otherwise ignored.
 pub fn open(path: &wstr, flags: OFlag, _mode: Mode) -> Result<i32> {
     use std::os::windows::io::IntoRawHandle as _;
-    let file = open_options(flags)
-        .open(fish_widestring::wcs2osstring(&path::to_native(path)))
-        .map_err(|_| Error::Other)?;
-    alloc_fd(file.into_raw_handle() as HANDLE, true)
+    // fish code redirects to the POSIX spelling in a few places (e.g. `<?` falls back to
+    // /dev/null). The virtual root has no /dev, so map it onto the native null device.
+    let native = if is_native_null_path(path) {
+        path::dev_null()
+    } else {
+        path::to_native(path)
+    };
+    let is_null = is_native_null_path(path);
+    let result = if is_null {
+        // The Windows null device is a character device, not a regular file, and Rust's
+        // CreateFile-based `OpenOptions` refuses to open it (CREATE_ALWAYS / OPEN_ALWAYS do not
+        // apply to devices). Open it directly and pick a disposition the device accepts.
+        let disposition = if flags.contains(OFlag::O_CREAT) && !flags.contains(OFlag::O_TRUNC) {
+            windows_sys::Win32::Storage::FileSystem::OPEN_ALWAYS
+        } else {
+            windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING
+        };
+        null_device_handle(disposition)
+    } else {
+        open_options(flags)
+            .open(fish_widestring::wcs2osstring(&native))
+            .map(|f| f.into_raw_handle() as HANDLE)
+            .map_err(|_| Error::Other)
+    };
+    let handle = result?;
+    alloc_fd(handle, true)
+}
+
+/// Open the native null device with the given `CreateFileW` disposition.
+fn null_device_handle(disposition: u32) -> std::result::Result<HANDLE, Error> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let native = fish_widestring::wcs2zstring(&path::dev_null());
+    let handle = unsafe {
+        CreateFileW(
+            native.as_wide_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            disposition,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    Ok(handle)
+}
+
+/// Return true if `path` names the null device, in either the POSIX spelling or the native one.
+///
+/// Win32 resolves `NUL` even inside a directory prefix (`C:\tmp\NUL` is the device); Wine does
+/// not, so compare the last component case-insensitively. A real file of that name cannot be
+/// created through the Win32 API anyway, as it always names the device.
+fn is_native_null_path(path: &wstr) -> bool {
+    if path == L!("/dev/null") {
+        return true;
+    }
+    let name = path
+        .split('/')
+        .last()
+        .unwrap_or(path)
+        .split('\\')
+        .last()
+        .unwrap_or(path);
+    name.to_lowercase().as_utfstr() == path::dev_null().to_lowercase()
 }
 
 /// Open a directory, returning a new pseudo-fd (owned).

@@ -4,7 +4,6 @@
 
 #[cfg(not(windows))]
 use crate::common::{WSL, is_windows_subsystem_for_linux};
-#[cfg(not(windows))]
 use crate::wutil::wbasename;
 use crate::{
     ast,
@@ -24,8 +23,8 @@ use crate::{
     signal::{RawSignal, signal_set_handlers_once},
     topic_monitor::{self, GenerationsList, Topic},
 };
-// Wait handles (`wait`, `--on-process-exit` bookkeeping) are built on Unix job control.
-#[cfg(not(windows))]
+// Wait handles back `wait` and `--on-process-exit` bookkeeping on both platforms: Unix completes
+// them from SIGCHLD, Windows from polling the child handles.
 use crate::wait_handle::{WaitHandle, WaitHandleRef, WaitHandleStore};
 #[cfg(not(windows))]
 use crate::wutil::perror_nix;
@@ -540,7 +539,6 @@ pub struct Process {
 
     // The wait handle. This is constructed lazily, and cached.
     // This may be null.
-    #[cfg(not(windows))]
     wait_handle: RefCell<Option<WaitHandleRef>>,
 }
 
@@ -667,7 +665,6 @@ impl Process {
     }
 
     /// Return the wait handle for the process, if it exists.
-    #[cfg(not(windows))]
     pub fn wait_handle(&self) -> Option<WaitHandleRef> {
         self.wait_handle.borrow().clone()
     }
@@ -683,7 +680,6 @@ impl Process {
     /// Create a wait handle for the process.
     /// As a process does not know its job ID, we pass it in.
     /// Note this will return null if the process is not waitable (has no pid).
-    #[cfg(not(windows))]
     pub fn make_wait_handle(&self, jid: InternalJobId) -> Option<WaitHandleRef> {
         let pid = self.pid()?;
         if self.wait_handle.borrow().is_none() {
@@ -1834,7 +1830,6 @@ fn remove_disowned_jobs(jobs: &mut Vec<Rc<Job>>) {
 
 /// Given that a job has completed, check if it may be wait'ed on; if so add it to the wait handle
 /// store. Then mark all wait handles as complete.
-#[cfg(not(windows))]
 fn save_wait_handle_for_completed_job(job: &Job, store: &mut WaitHandleStore) {
     assert!(job.is_completed(), "Job not completed");
     // Are we a background job?
@@ -1918,12 +1913,9 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
         completed_jobs.push(j.clone());
         false
     });
-    #[cfg(not(windows))]
     for j in completed_jobs {
         save_wait_handle_for_completed_job(&j, parser.mut_wait_handles());
     }
-    #[cfg(windows)]
-    let _ = completed_jobs;
 
     // Emit calls to fish_job_summary.
     let printed = summarize_jobs(parser, &jobs_to_summarize);
