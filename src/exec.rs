@@ -13,9 +13,7 @@ use crate::env::{EnvSetMode, EnvStack};
 use crate::env_dispatch::use_posix_spawn;
 #[cfg(unix)]
 use crate::fds::open_cloexec;
-use crate::fds::{
-    BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes, make_fd_blocking,
-};
+use crate::fds::{BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes, make_fd_blocking};
 use crate::flog::{flog, flogf};
 #[cfg(have_posix_spawn)]
 use crate::fork_exec::spawn::PosixSpawner;
@@ -34,6 +32,7 @@ use crate::io::{
 };
 #[cfg(unix)]
 use crate::nix::isatty;
+#[cfg(unix)]
 use crate::null_terminated_array::OwningNullTerminatedArray;
 use crate::parser::{Block, BlockId, BlockType, EvalRes, Parser, ParserEnvSetMode};
 use crate::prelude::*;
@@ -57,9 +56,9 @@ use crate::trace::trace_if_enabled_with_args;
 use crate::tty_handoff::TtyHandoff;
 #[cfg(unix)]
 use crate::wutil::{fish_wcstol, perror_nix};
-use fish_common::{ScopeGuard, truncate_at_nul, write_loop};
 #[cfg(unix)]
 use fish_common::exit_without_destructors;
+use fish_common::{ScopeGuard, truncate_at_nul, write_loop};
 #[cfg(windows)]
 use fish_sys::isatty;
 use fish_widestring::{ToWString as _, bytes2wcstring, wcs2bytes, wcs2zstring};
@@ -84,23 +83,23 @@ use nix::{
     unistd::{getpgrp, getpid},
 };
 #[cfg(unix)]
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::sync::LazyLock;
-use std::io::Write as _;
-#[cfg(unix)]
 use std::ffi::CStr;
 #[cfg(unix)]
 use std::io::Read as _;
+use std::io::Write as _;
 #[cfg(unix)]
 use std::mem::MaybeUninit;
 #[cfg(unix)]
 use std::num::NonZeroU32;
 #[cfg(unix)]
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::LazyLock;
 #[cfg(unix)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 /// The singleton shared exec thread pool.
 /// This is used to write the output of internal processes (e.g. builtins)
@@ -506,6 +505,7 @@ fn launch_process_nofork(vars: &EnvStack, p: &Process) -> ! {
 
     // Construct envp.
     let envp = vars.export_array();
+    #[cfg_attr(windows, allow(unused_variables))]
     let actual_cmd = wcs2zstring(&p.actual_cmd);
 
     // Ensure the terminal modes are what they were before we changed them.
@@ -945,9 +945,11 @@ fn exec_external_command(
     proc_io_chain: &IoChain,
 ) -> LaunchResult {
     assert!(p.is_external(), "Process is not external");
-    // Get argv and envv before we fork.
-    let narrow_argv = p.argv().iter().map(|s| wcs2zstring(s)).collect();
-    let argv = OwningNullTerminatedArray::new(narrow_argv);
+    // Get argv and envv before we fork. On Windows the spawner takes the strings directly.
+    #[cfg(unix)]
+    let argv = OwningNullTerminatedArray::new(p.argv().iter().map(|s| wcs2zstring(s)).collect());
+    #[cfg(unix)]
+    let envv = parser.vars().export_array();
 
     // Convert our IO chain to a dup2 sequence.
     let dup2s = dup2_list_resolve_chain(proc_io_chain);
@@ -966,8 +968,7 @@ fn exec_external_command(
     // Note this will also affect stdout and stderr if they refer to the same tty.
     _ = make_fd_blocking(STDIN_FILENO);
 
-    let envv = parser.vars().export_array();
-
+    #[cfg_attr(windows, allow(unused_variables))]
     let actual_cmd = wcs2zstring(&p.actual_cmd);
 
     #[cfg(have_posix_spawn)]
@@ -1022,15 +1023,95 @@ fn exec_external_command(
     }
     #[cfg(windows)]
     {
-        // Windows launches external commands with CreateProcessW; implemented in a later stage.
-        // See doc_internal/windows-port.md §4.
-        let _ = (&dup2s, pgroup_policy, &actual_cmd, &argv, &envv);
-        flog!(
-            warning,
-            "launching external commands is not yet supported on Windows"
-        );
-        p.status.set(ProcStatus::from_exit_code(EXIT_FAILURE));
-        Err(())
+        // Windows has no process groups; the Job Object takes their place.
+        let _ = pgroup_policy;
+        launch_native_process(parser, j, p, &dup2s)
+    }
+}
+
+/// Launch an external command on Windows with `CreateProcessW`.
+///
+/// There is no fork, so the standard handles are computed from the redirection list and passed to
+/// the child explicitly; see doc_internal/windows-port.md §4.
+#[cfg(windows)]
+fn launch_native_process(
+    parser: &mut Parser,
+    j: &Job,
+    p: &Process,
+    dup2s: &crate::redirection::Dup2List,
+) -> LaunchResult {
+    use fish_sys::windows::{SpawnOptions, spawn};
+
+    // The child's standard handles are whatever the redirection list maps the standard fds to.
+    let handle_for = |fd: i32| {
+        let target = dup2s.fd_for_target_fd(fd);
+        (target >= 0)
+            .then(|| fish_sys::windows::handle_for_fd(target))
+            .flatten()
+    };
+    let stdin = handle_for(STDIN_FILENO);
+    let stdout = handle_for(STDOUT_FILENO);
+    let stderr = handle_for(STDERR_FILENO);
+
+    let mut args = p.argv().iter().map(|s| s.to_owned()).collect::<Vec<_>>();
+    if !args.is_empty() {
+        args.remove(0);
+    }
+    // The command was found through fish's virtual root; Win32 needs the native form.
+    let program = crate::path::path_to_native_for_exec(&p.actual_cmd);
+
+    // The environment block needs the individual name/value strings.
+    let env = parser.vars().export_pairs();
+
+    // The child's working directory is the shell's PWD, translated to a native path.
+    let cwd = Some(fish_sys::path::to_native(&parser.vars().get_pwd_slash()));
+
+    // Every external process joins its group's Job Object, so that the whole pipeline can be
+    // terminated at once.
+    let job = j.group().native_job().and_then(|job| job.dup());
+
+    let options = SpawnOptions {
+        program,
+        args,
+        cwd,
+        env: Some(env),
+        stdin,
+        stdout,
+        stderr,
+        job,
+        // A console child shares our console; anything else must not allocate one.
+        console: stdin.is_some_and(|h| {
+            fish_sys::isatty(fish_sys::windows::fd_for_handle(h as usize).unwrap_or(-1))
+        }),
+        ..Default::default()
+    };
+
+    match spawn(options) {
+        Ok(child) => {
+            let pid = crate::proc::Pid::new(child.id() as i32);
+            crate::proc::register_native_child(pid, child);
+            p.set_pid(pid);
+            flogf!(
+                exec_fork,
+                "Fork #? pid %d: spawned external command '%s'",
+                pid,
+                p.actual_cmd
+            );
+            if p.leads_pgrp && j.group().wants_job_control() {
+                j.group().set_pgid(pid);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let message = format!(
+                "fish: Failed to execute command '{}': {}\n",
+                p.actual_cmd,
+                std::io::Error::from(err)
+            );
+            _ = std::io::stderr().write_all(message.as_bytes());
+            p.status.set(ProcStatus::from_exit_code(EXIT_FAILURE));
+            Err(())
+        }
     }
 }
 

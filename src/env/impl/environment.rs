@@ -1,7 +1,7 @@
 use super::var::{ELECTRIC_VARIABLES, ElectricVar, is_read_only};
-use crate::env::{
-    EnvMode, EnvSetMode, EnvStackSetResult, EnvVar, EnvVarFlags, PATH_ARRAY_SEP, Statuses, VarTable,
-};
+#[cfg(not(windows))]
+use crate::env::PATH_ARRAY_SEP;
+use crate::env::{EnvMode, EnvSetMode, EnvStackSetResult, EnvVar, EnvVarFlags, Statuses, VarTable};
 use crate::env_universal_common::EnvUniversal;
 use crate::flog::flog;
 use crate::global_safety::RelaxedAtomicBool;
@@ -34,9 +34,18 @@ pub fn uvars() -> MutexGuard<'static, EnvUniversal> {
 pub static UVAR_SCOPE_IS_GLOBAL: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
 /// Apply the pathvar behavior, splitting about colons.
+///
+/// On Windows a `;` separates paths natively, so inherited path lists are split on `;` only:
+/// fish's drive roots (`/c/foo`) never contain a colon, and splitting a native `C:\...` on `:`
+/// would leave a stray drive letter behind.
 pub fn colon_split<T: AsRef<wstr>>(val: &[T]) -> Vec<WString> {
+    #[cfg(windows)]
+    let sep = fish_sys::windows::path::path_list_separator();
     let mut split_val = Vec::new();
     for str in val.iter() {
+        #[cfg(windows)]
+        split_val.extend(str.as_ref().split(sep).map(|s| s.to_owned()));
+        #[cfg(not(windows))]
         split_val.extend(str.as_ref().split(PATH_ARRAY_SEP).map(|s| s.to_owned()));
     }
     split_val
@@ -491,6 +500,29 @@ impl EnvScopedImpl {
                 table.remove(key);
             }
         }
+    }
+
+    /// Return the exported variables as a list of `(name, value)` pairs.
+    ///
+    /// This is what Windows uses to build the child environment block: the block needs the
+    /// individual strings, not the `NAME=value` form.
+    #[cfg(windows)]
+    pub fn export_pairs(&self, lock: &EnvLockGuard) -> Vec<(WString, WString)> {
+        let mut vals = VarTable::new();
+        Self::get_exported(lock, &self.globals, &mut vals);
+        Self::get_exported(lock, &self.locals, &mut vals);
+        for (key, var) in uvars().get_table() {
+            if var.exports() {
+                vals.entry(key.clone()).or_insert(var.clone());
+            }
+        }
+        vals.insert(
+            L!("PWD").to_owned(),
+            EnvVar::new_from_name(L!("PWD"), self.perproc_data.pwd.clone()),
+        );
+        vals.into_iter()
+            .map(|(key, val)| (key, val.as_string().to_owned()))
+            .collect()
     }
 
     /// Return a newly allocated export array.

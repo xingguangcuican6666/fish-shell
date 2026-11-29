@@ -20,13 +20,13 @@ use windows_sys::Win32::{
         ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND,
         ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     },
-    System::Console::{
-        GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
         OPEN_EXISTING,
+    },
+    System::Console::{
+        GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     },
 };
 
@@ -34,6 +34,8 @@ use windows_sys::Win32::{
 /// actually inspects; everything else is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    /// The requested program could not be found.
+    ENOEXEC,
     /// The operation was interrupted, and may be retried.
     EINTR,
     /// The resource is temporarily unavailable (non-blocking I/O), retry later.
@@ -171,6 +173,7 @@ impl std::fmt::Display for Error {
             Error::EWOULDBLOCK => "Operation would block",
             Error::EPIPE => "Broken pipe",
             Error::ENOTTY => "Inappropriate ioctl for device",
+            Error::ENOEXEC => "Exec format error",
             Error::ENOENT => "No such file or directory",
             Error::EACCES => "Permission denied",
             Error::Other => "Other error",
@@ -188,6 +191,7 @@ impl From<Error> for std::io::Error {
             Error::EAGAIN | Error::EWOULDBLOCK => std::io::ErrorKind::WouldBlock,
             Error::EPIPE => std::io::ErrorKind::BrokenPipe,
             Error::ENOTTY => std::io::ErrorKind::Unsupported,
+            Error::ENOEXEC => std::io::ErrorKind::NotFound,
             Error::ENOENT => std::io::ErrorKind::NotFound,
             Error::EACCES => std::io::ErrorKind::PermissionDenied,
             Error::Other => std::io::ErrorKind::Other,
@@ -437,6 +441,23 @@ pub fn wait_readable(fd: i32, timeout_ms: u32) -> Result<bool> {
     }
 }
 
+/// Wait on a raw handle for up to `timeout_ms`. Returns `Some(0)` if signalled, `Some(258)` on
+/// timeout, and `None` on error.
+pub fn wait_handle(handle: HANDLE, timeout_ms: u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    let timeout = if timeout_ms == u32::MAX {
+        INFINITE
+    } else {
+        timeout_ms
+    };
+    match unsafe { WaitForSingleObject(handle, timeout) } {
+        WAIT_OBJECT_0 => Some(0),
+        WAIT_TIMEOUT => Some(WAIT_TIMEOUT),
+        _ => None,
+    }
+}
+
 /// Install a non-owning entry for `handle` and return its pseudo-fd, reusing an existing entry if
 /// there is one.
 ///
@@ -549,14 +570,114 @@ pub fn is_pipe(fd: i32) -> bool {
     unsafe { GetFileType(handle) == FILE_TYPE_PIPE }
 }
 
-/// Read from an fd, retrying on EINTR. A closed pipe reports end-of-file as 0 bytes.
-pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
-    let Some(handle) = handle_for_fd(fd) else {
-        return Err(Error::Other);
-    };
+/// How long [`read_blocked`] waits for the writer end before giving up.
+///
+/// A blocking `ReadFile` on a pipe whose write end is held by the process itself would wait for
+/// data that may never come (POSIX non-blocking fds have no Win32 equivalent for anonymous
+/// pipes). Callers that drain a pipe expect a short poll instead; see `check_readable`.
+const PIPE_POLL_TIMEOUT_MS: u32 = 10;
+
+/// Drains a pipe: reads whatever is buffered now, or nothing at all.
+///
+/// Callers that already know data is available (for example after a readability notification)
+/// must not block waiting for more, which a blocking `ReadFile` would do on Windows.
+pub fn read_nonblocking(fd: i32, buf: &mut [u8]) -> Result<usize> {
+    let mut buf = buf;
     if buf.is_empty() {
         return Ok(0);
     }
+    let Some(handle) = handle_for_fd(fd) else {
+        return Err(Error::Other);
+    };
+    if is_pipe(fd) {
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let mut avail = 0u32;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // The write end is gone.
+            return Ok(0);
+        }
+        if avail == 0 {
+            return Err(Error::EWOULDBLOCK);
+        }
+        // Never ask for more than is available: a pipe read with a larger buffer blocks until the
+        // buffer is full, which would hang the caller.
+        let take = (avail as usize).min(buf.len());
+        buf = &mut buf[..take];
+    }
+    let mut read = 0u32;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return Ok(read as usize);
+    }
+    match Error::last_os_error() {
+        Error::EWOULDBLOCK | Error::EPIPE => Ok(0), // treat a closed pipe as EOF
+        err => Err(err),
+    }
+}
+
+/// Read from an fd, retrying on EINTR. A closed pipe reports end-of-file as 0 bytes.
+///
+/// Pipe reads never block indefinitely: they poll for at most [`PIPE_POLL_TIMEOUT_MS`] and
+/// return `EWOULDBLOCK` if no data arrived, matching the non-blocking reads POSIX callers expect.
+pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
+    let mut buf = buf;
+    let Some(handle) = handle_for_fd(fd) else {
+        return Err(Error::Other);
+    };
+    if buf.is_empty() || !is_pipe(fd) {
+        return read_nonblocking(fd, buf);
+    }
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut avail = 0u32;
+    let peek = |avail: &mut u32| unsafe {
+        PeekNamedPipe(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if peek(&mut avail) == 0 {
+        // The write end is gone.
+        return Ok(0);
+    }
+    if avail == 0 {
+        if wait_readable(fd, PIPE_POLL_TIMEOUT_MS) != Ok(true) {
+            return Err(Error::EWOULDBLOCK);
+        }
+        // Re-check; the data may have been consumed by someone else in the meantime.
+        if peek(&mut avail) == 0 {
+            return Ok(0);
+        }
+    }
+    // Never ask for more than is available: a pipe read with a larger buffer blocks until the
+    // buffer is full, which would hang `read_all_available`.
+    let take = (avail as usize).min(buf.len());
+    if take == 0 {
+        // A zero-length ReadFile may block on Wine, so report rather than loop.
+        return Err(Error::EWOULDBLOCK);
+    }
+    buf = &mut buf[..take];
     let mut read = 0u32;
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::ReadFile(
@@ -685,6 +806,30 @@ pub mod path {
         out
     }
 
+    /// The environment variable separator for the native form of a path list.
+    pub fn path_list_separator() -> char {
+        ';'
+    }
+
+    /// Translate a fish path list (`/c/a:/d/b`) to a native one (`C:\a;D:\b`), for environment
+    /// variables such as `PATH`.
+    ///
+    /// fish joins path variables with `:` internally (its list separator never appears in a drive
+    /// root), so that is what the input is split on; single paths are translated with [`to_native`].
+    pub fn path_list_to_native(list: &wstr) -> WString {
+        let mut out = WString::new();
+        for (i, item) in list.split(':').enumerate() {
+            if i > 0 {
+                out.push(path_list_separator());
+            }
+            if item.is_empty() {
+                continue;
+            }
+            out.push_utfstr(&to_native(item));
+        }
+        out
+    }
+
     /// The native path of the null device.
     pub fn dev_null() -> WString {
         L!("NUL").to_owned()
@@ -733,4 +878,523 @@ pub mod path {
     /// A `HANDLE` helper for callers that need the raw type; re-exported for convenience.
     #[allow(dead_code)]
     pub type RawHandle = HANDLE;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Process creation
+// ---------------------------------------------------------------------------------------------
+
+/// A launched child process: a process handle plus the job object (if any) owning it.
+///
+/// Windows has no `fork`/`exec`, so fish's process layer treats this as the child's identity.
+/// Dropping it does not terminate the child; use [`Child::terminate`] or `JobObject` for that.
+pub struct Child {
+    process: HANDLE,
+    job: Option<JobObject>,
+}
+
+unsafe impl Send for Child {}
+
+impl Child {
+    /// The OS process id.
+    pub fn id(&self) -> u32 {
+        use windows_sys::Win32::System::Threading::GetProcessId;
+        unsafe { GetProcessId(self.process) }
+    }
+
+    /// The OS process handle.
+    pub fn handle(&self) -> HANDLE {
+        self.process
+    }
+
+    /// A reference to the job object owning this child, if job objects were requested.
+    pub fn job(&self) -> Option<&JobObject> {
+        self.job.as_ref()
+    }
+
+    pub fn into_job(mut self) -> Option<JobObject> {
+        self.job.take()
+    }
+
+    /// Return `Some(exit_code)` if the child has exited, `None` if it is still running.
+    ///
+    /// The process handle is never reaped in the POSIX sense; Windows keeps the exit code in the
+    /// handle until it is closed.
+    pub fn try_exit_code(&self) -> Option<u32> {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        // `STILL_ACTIVE` is not exported by windows-sys; its documented value is 259.
+        const STILL_ACTIVE: u32 = 259;
+        match unsafe { WaitForSingleObject(self.process, 0) } {
+            WAIT_TIMEOUT => return None,
+            WAIT_OBJECT_0 => {}
+            _ => return None,
+        }
+        let mut code: u32 = 0;
+        if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
+            return None;
+        }
+        if code == STILL_ACTIVE as u32 {
+            return None;
+        }
+        Some(code)
+    }
+
+    /// Block until the child exits and return its exit code.
+    pub fn wait(&self) -> u32 {
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                self.process,
+                windows_sys::Win32::System::Threading::INFINITE,
+            )
+        };
+        let mut code: u32 = 0;
+        unsafe {
+            windows_sys::Win32::System::Threading::GetExitCodeProcess(self.process, &mut code)
+        };
+        code
+    }
+
+    /// Terminate the child (and, if a job object is attached, its whole tree).
+    pub fn terminate(&self, exit_code: u32) -> Result<()> {
+        if let Some(job) = &self.job {
+            // Killing the job is the reliable way to get sub-processes too.
+            job.terminate(exit_code)?;
+        }
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(self.process, exit_code)
+        };
+        if ok == 0 && self.job.is_none() {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // Never block here: the child may outlive us.
+        drop(handle_owned(self.process));
+    }
+}
+
+/// A Windows Job Object, used to group the processes of a pipeline so they can be terminated,
+/// waited on, or suspended together. This replaces POSIX process groups.
+pub struct JobObject {
+    handle: HANDLE,
+}
+
+impl std::fmt::Debug for JobObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobObject").finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the handle is only used through Win32 calls, which are thread-safe.
+unsafe impl Send for JobObject {}
+unsafe impl Sync for JobObject {}
+
+impl JobObject {
+    /// Create a new job object.
+    pub fn new() -> Result<Self> {
+        let handle = unsafe {
+            windows_sys::Win32::System::JobObjects::CreateJobObjectW(
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(Error::last_os_error());
+        }
+        Ok(Self { handle })
+    }
+
+    /// Return the underlying handle.
+    pub fn handle(&self) -> HANDLE {
+        self.handle
+    }
+
+    /// Add a process to the job.
+    pub fn assign(&self, process: HANDLE) -> Result<()> {
+        let ok = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.handle, process)
+        };
+        if ok == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Wait for every process in the job to exit. Returns false on timeout.
+    /// Duplicate the job handle, for handing ownership to a spawned child record.
+    pub fn dup(&self) -> Option<Self> {
+        Some(Self {
+            handle: dup_handle(self.handle).ok()?,
+        })
+    }
+
+    pub fn wait_all(&self, timeout_ms: u32) -> bool {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+        let timeout = if timeout_ms == u32::MAX {
+            INFINITE
+        } else {
+            timeout_ms
+        };
+        match unsafe { WaitForSingleObject(self.handle, timeout) } {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            _ => false,
+        }
+    }
+
+    /// Terminate every process in the job.
+    pub fn terminate(&self, exit_code: u32) -> Result<()> {
+        let ok = unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, exit_code)
+        };
+        if ok == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        drop(handle_owned(self.handle));
+    }
+}
+
+/// Open an OS process by id, with the rights needed to wait on and terminate it.
+pub fn open_process(pid: u32) -> Result<Child> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return Err(Error::last_os_error());
+    }
+    Ok(Child {
+        process: handle,
+        job: None,
+    })
+}
+
+/// Find the executable image a native path refers to.
+///
+/// fish resolves commands through `%PATHEXT%`, so it may hand us `C:\...\cmd.exe` (fine) or a
+/// bare name. `CreateProcessW`'s `lpApplicationName` never applies `%PATHEXT%`, so complete the
+/// name here. Returns the original path if it already exists or nothing matches.
+pub fn resolve_executable(native: &wstr) -> Option<WString> {
+    let exists = |p: &WString| {
+        std::fs::metadata(fish_widestring::wcs2osstring(p))
+            .map(|md| md.is_file())
+            .unwrap_or(false)
+    };
+    if exists(&native.to_owned()) {
+        return Some(native.to_owned());
+    }
+    let file_name = native
+        .chars()
+        .rev()
+        .take_while(|c| *c != '\\' && *c != '/')
+        .collect::<Vec<_>>();
+    let has_extension = file_name.contains(&'.');
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    if !has_extension {
+        for ext in pathext.split(';') {
+            if ext.is_empty() {
+                continue;
+            }
+            let mut candidate = native.to_owned();
+            candidate.push_utfstr(&fish_widestring::str2wcstring(ext));
+            if exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    Some(native.to_owned())
+}
+
+/// Environment block for [`spawn`]: UTF-16 `NAME=VALUE` strings, NUL-terminated, sorted so that
+/// the drive-letter variables come first (required by `CreateProcessW`).
+///
+/// Values are encoded as UTF-16 by `encode_utf16`, so characters outside the BMP produce the
+/// surrogate pairs `CreateProcessW` expects.
+fn build_environment_block(env: &[(WString, WString)]) -> Vec<u16> {
+    let mut pairs: Vec<&(WString, WString)> = env.iter().collect();
+    // The block must be sorted case-insensitively by name; names beginning with `=` sort first.
+    pairs.sort_by(|a, b| {
+        let leading = |p: &(WString, WString)| !p.0.chars().next().is_some_and(|c| c == '=');
+        leading(a)
+            .cmp(&leading(b))
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    let mut block = Vec::new();
+    for (name, value) in pairs {
+        block.extend(name.encode_utf16());
+        block.push(u16::from(b'='));
+        if is_path_list_variable(name) {
+            block.extend(path::path_list_to_native(value).encode_utf16());
+        } else {
+            block.extend(value.encode_utf16());
+        }
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Variables whose values are lists of paths separated by `;`, and which native programs expect
+/// in native form.
+fn is_path_list_variable(name: &wstr) -> bool {
+    name == "PATH" || name == "CDPATH" || name == "MANPATH" || name.ends_with("_PATH")
+}
+
+/// Options for [`spawn`].
+pub struct SpawnOptions {
+    /// Native (Win32) path of the executable.
+    pub program: WString,
+    /// Arguments, excluding the program name. `bat`/`cmd` scripts are launched via `cmd.exe /c`.
+    pub args: Vec<WString>,
+    /// Native working directory, or `None` to inherit.
+    pub cwd: Option<WString>,
+    /// Environment as `(name, value)` pairs, or `None` to inherit.
+    pub env: Option<Vec<(WString, WString)>>,
+    /// Desired stdin handle, or `None` to inherit.
+    pub stdin: Option<HANDLE>,
+    /// Desired stdout handle, or `None` to inherit.
+    pub stdout: Option<HANDLE>,
+    /// Desired stderr handle, or `None` to inherit.
+    pub stderr: Option<HANDLE>,
+    /// If set, put the child (and its whole tree) in this job object.
+    pub job: Option<JobObject>,
+    /// Whether the child should be a console process. If false it gets `CREATE_NO_WINDOW`.
+    pub console: bool,
+}
+
+impl Default for SpawnOptions {
+    fn default() -> Self {
+        Self {
+            program: WString::new(),
+            args: vec![],
+            cwd: None,
+            env: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            job: None,
+            console: true,
+        }
+    }
+}
+
+/// Quote one argument for the `CreateProcessW` command line.
+///
+/// This follows the MSVCRT / CommandLineToArgvW rules: wrap in double quotes and backslash-escape
+/// every backslash that precedes a quote or the closing quote.
+pub fn quote_arg(arg: &wstr) -> WString {
+    let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+    let mut out = WString::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// The extensions `cmd.exe` understands as scripts rather than executables.
+fn is_batch_script(path: &wstr) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".bat") || lower.ends_with(".cmd")
+}
+
+/// Launch an external command.
+///
+/// The child's standard handles are passed explicitly through `STARTUPINFOEX` attribute lists, so
+/// no handle inheritance is used (fish keeps many unrelated handles open).
+pub fn spawn(options: SpawnOptions) -> Result<Child> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_PARAMETER, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
+        UpdateProcThreadAttribute,
+    };
+
+    // Scripts are run by the command interpreter.
+    let mut program = options.program.clone();
+    let mut args = options.args.clone();
+    if is_batch_script(&options.program) {
+        let mut prefixed = vec![L!("/c").to_owned(), program.clone()];
+        prefixed.append(&mut args);
+        args = prefixed;
+        program = L!("cmd.exe").to_owned();
+    }
+
+    let program_z = fish_widestring::wcs2zstring(&program);
+    let cwd_z = options
+        .cwd
+        .as_ref()
+        .map(|c| fish_widestring::wcs2zstring(c));
+
+    // Build the command line: the program name is quoted as an argument, then the remaining ones.
+    let mut command_line = quote_arg(&program);
+    for arg in &args {
+        command_line.push(' ');
+        command_line.push_utfstr(&quote_arg(arg));
+    }
+    let mut command_line_z: Vec<u16> = command_line.as_utfstr().encode_utf16().collect();
+    command_line_z.push(0);
+
+    let env_block = options.env.as_ref().map(|env| build_environment_block(env));
+    let mut flags = CREATE_UNICODE_ENVIRONMENT;
+    if !options.console {
+        flags |= CREATE_NO_WINDOW;
+    }
+
+    // The handles we want the child to inherit, positioned as stdin/stdout/stderr.
+    let mut std_handles: Vec<HANDLE> = Vec::new();
+    unsafe {
+        for handle in [options.stdin, options.stdout, options.stderr]
+            .into_iter()
+            .flatten()
+        {
+            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(if Error::last_os_error() == Error::Other {
+                    Error::Other
+                } else {
+                    Error::last_os_error()
+                });
+            }
+            std_handles.push(handle);
+        }
+    }
+    let _ = ERROR_INVALID_PARAMETER;
+
+    // Build the attribute list.
+    let mut attr_size: usize = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    let mut attr_buf = vec![0u8; attr_size];
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    if !std_handles.is_empty() {
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags |= windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = options.stdin.unwrap_or(std::ptr::null_mut());
+        startup.StartupInfo.hStdOutput = options.stdout.unwrap_or(std::ptr::null_mut());
+        startup.StartupInfo.hStdError = options.stderr.unwrap_or(std::ptr::null_mut());
+        unsafe {
+            if InitializeProcThreadAttributeList(attr_buf.as_mut_ptr().cast(), 1, 0, &mut attr_size)
+                == 0
+            {
+                return Err(Error::last_os_error());
+            }
+            let list: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
+            if UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                std_handles.as_mut_ptr().cast(),
+                std::mem::size_of_val(&std_handles[0]) * std_handles.len(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) == 0
+            {
+                DeleteProcThreadAttributeList(list);
+                return Err(Error::last_os_error());
+            }
+            startup.lpAttributeList = list;
+        }
+    }
+
+    // Start suspended so the job object can be attached before the child runs.
+    flags |= CREATE_SUSPENDED;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            program_z.as_wide_ptr(),
+            command_line_z.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            if std_handles.is_empty() { 0 } else { 1 },
+            flags,
+            env_block
+                .as_ref()
+                .map(|b| b.as_ptr().cast())
+                .unwrap_or(std::ptr::null()),
+            cwd_z
+                .as_ref()
+                .map(|c| c.as_wide_ptr())
+                .unwrap_or(std::ptr::null()),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    };
+    if !startup.lpAttributeList.is_null() {
+        unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
+    }
+    if ok == 0 {
+        return Err(Error::last_os_error());
+    }
+    drop(handle_owned(info.hThread));
+
+    let child = Child {
+        process: info.hProcess,
+        job: options.job,
+    };
+    if let Some(job) = child.job() {
+        if let Err(err) = job.assign(child.handle()) {
+            let _ = child.terminate(1);
+            return Err(err);
+        }
+    }
+    // Resume the child now that it is in the job.
+    {
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, info.dwThreadId) };
+        if !thread.is_null() {
+            unsafe { ResumeThread(thread) };
+            drop(handle_owned(thread));
+        }
+    }
+    Ok(child)
 }

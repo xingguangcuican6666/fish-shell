@@ -272,7 +272,7 @@ pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
 /// 1. Collapse multiple /s into a single /, except maybe at the beginning.
 /// 2. .. goes up a level.
 /// 3. Remove /./ in the middle.
-pub fn normalize_path(path: &wstr, allow_leading_double_slashes: bool) -> WString {
+fn normalize_path_impl(path: &wstr, allow_leading_double_slashes: bool) -> WString {
     // Count the leading slashes.
     let sep = '/';
     let mut leading_slashes: usize = 0;
@@ -314,6 +314,23 @@ pub fn normalize_path(path: &wstr, allow_leading_double_slashes: bool) -> WStrin
         result.push('.');
     }
     result
+}
+
+/// "Normalize" a path into fish's virtual-root form.
+///
+/// On Windows, native paths and drive-relative paths have to be translated first: `..` must not
+/// climb above a drive root, and `/c` must stay the root of the C: drive.
+pub fn normalize_path(path: &wstr, allow_leading_double_slashes: bool) -> WString {
+    #[cfg(not(windows))]
+    {
+        normalize_path_impl(path, allow_leading_double_slashes)
+    }
+    #[cfg(windows)]
+    {
+        let translated = fish_sys::path::to_native(path);
+        let normalized = normalize_path_impl(&translated, allow_leading_double_slashes);
+        fish_sys::path::from_native(&normalized)
+    }
 }
 
 /// Given an input path `path` and a working directory `wd`, do a "normalizing join" in a way

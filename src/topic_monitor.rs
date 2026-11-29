@@ -194,10 +194,10 @@ fn die(msg: &str) {
 
 /// Returns the raw fd of an owned fd on both platforms.
 fn fd_of(fd: &crate::fds::OwnedFd) -> crate::fds::RawFd {
-    #[cfg(unix)]
-    use std::os::fd::AsRawFd as _;
     #[cfg(windows)]
     use fish_sys::fd::AsRawFd as _;
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd as _;
     fd.as_raw_fd()
 }
 
@@ -277,8 +277,11 @@ impl BinarySemaphore {
                     #[cfg(windows)]
                     match fish_sys::read_blocked(fd, std::slice::from_mut(&mut ignored)) {
                         Ok(1) => break,
-                        Ok(0) => die("read"),
+                        // A widowed pipe (EOF) is not fatal here: wait for the next post.
                         Ok(_) => continue,
+                        Err(fish_sys::Error::EAGAIN) | Err(fish_sys::Error::EWOULDBLOCK) => {
+                            continue;
+                        }
                         Err(_) => die("read"),
                     }
                 }

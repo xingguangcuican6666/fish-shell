@@ -25,11 +25,21 @@ use super::{
     iothreads::{self, Debouncers},
     word_motion::{MoveWordDir, MoveWordStateMachine, MoveWordStyle},
 };
+#[cfg(unix)]
+use crate::fds::make_fd_blocking;
+#[cfg(unix)]
+use crate::global_safety::RelaxedAtomicBool;
+#[cfg(unix)]
+use crate::tty_handoff::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TtyHandoff, XTGETTCAP_QUERY_OS_NAME, deactivate_tty_protocols,
+    get_tty_protocols_active, initialize_tty_protocols,
+};
 use crate::{
     abbrs::{self, abbrs_match},
     ast::{self, Kind, is_same_node},
     builtins::{ErrorCode, STATUS_CMD_ERROR, STATUS_CMD_OK},
     common::get_program_name,
+    common::shell_modes,
     complete::{
         CompleteFlags, Completion, CompletionList, CompletionRequestOptions, ReplacementScope,
         WantsEscaping, WantsSuffix, WillReplaceToken, complete, complete_load, sort_and_prioritize,
@@ -105,23 +115,18 @@ use crate::{
     tokenizer::{
         TokFlags, TokenType, Tokenizer, quote_end, tok_command, variable_assignment_equals_pos,
     },
-    common::shell_modes,
     wildcard::wildcard_has,
     wutil::{fstat, perror_nix, wstat},
 };
-#[cfg(unix)]
-use crate::fds::make_fd_blocking;
-#[cfg(unix)]
-use crate::global_safety::RelaxedAtomicBool;
 use assert_matches::assert_matches;
+#[cfg(unix)]
+use fish_common::restore_term_foreground_process_group_for_exit;
 use fish_common::{
     EscapeFlags, EscapeStringStyle, STDIN_FD, STDOUT_FD, ScopeGuard, escape, escape_string,
     escape_string_with_quote, get_obfuscation_read_char, help_section, write_loop,
 };
 #[cfg(unix)]
 use fish_common::{STDERR_FD, exit_without_destructors};
-#[cfg(unix)]
-use fish_common::restore_term_foreground_process_group_for_exit;
 use fish_fallback::{fish_wcwidth, lowercase};
 use fish_feature_flags::FeatureFlag;
 use fish_util::perror;
@@ -131,15 +136,17 @@ use fish_wcstringutil::{
     string_prefixes_string_maybe_case_insensitive,
 };
 use fish_widestring::{ELLIPSIS_CHAR, UTF8_BOM_WCHAR, bytes2wcstring};
-use libc::{SIGINT, STDIN_FILENO, STDOUT_FILENO};
 #[cfg(unix)]
 use libc::{_POSIX_VDISABLE, VMIN, VQUIT, VSUSP, VTIME, c_char};
-#[cfg(unix)]
-use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
+use libc::{SIGINT, STDIN_FILENO, STDOUT_FILENO};
 #[cfg(unix)]
 use nix::errno::Errno;
 #[cfg(unix)]
 use nix::fcntl;
+#[cfg(unix)]
+use nix::sys::termios::SetArg;
+#[cfg(unix)]
+use nix::unistd::{self, tcgetpgrp, tcsetpgrp};
 #[cfg(unix)]
 use nix::{
     fcntl::OFlag,
@@ -151,14 +158,7 @@ use nix::{
     unistd::{Pid as NullablePid, getpgrp, getpid, setpgid},
 };
 #[cfg(unix)]
-use nix::unistd::{self, tcgetpgrp, tcsetpgrp};
-#[cfg(unix)]
-use nix::sys::termios::SetArg;
-#[cfg(unix)]
-use crate::tty_handoff::{
-    SCROLL_CONTENT_UP_TERMINFO_CODE, TtyHandoff, XTGETTCAP_QUERY_OS_NAME, deactivate_tty_protocols,
-    get_tty_protocols_active, initialize_tty_protocols,
-};
+use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
 #[cfg(unix)]
 const SIGHUP: i32 = libc::SIGHUP;
 // There is no SIGHUP signal on Windows; keep the conventional POSIX number for the
@@ -179,6 +179,8 @@ use crate::reader::win_tty::{
     get_tty_protocols_active, initialize_tty_protocols,
 };
 
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 use std::{
     borrow::Cow,
     cell::{LazyCell, OnceCell, UnsafeCell},
@@ -194,8 +196,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(windows)]
-use fish_sys::fd::RawFd;
 
 /// A description of where fish is in the process of exiting.
 #[repr(u8)]
@@ -977,6 +977,7 @@ fn read_i(parser: &mut Parser) {
 /// Read non-interactively.  Read input from stdin without displaying the prompt, using syntax
 /// highlighting. This is used for reading scripts and init files.
 /// The file is not closed.
+#[cfg(not(windows))]
 fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
     let md = match fstat(fd) {
         Ok(md) => md,
@@ -998,15 +999,11 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
             error,
             wgettext_fmt!("Unable to read input file: %s", Errno::EISDIR.desc())
         );
-        #[cfg(windows)]
-        flog!(error, wgettext!("Unable to read input file: Is a directory"));
         return Err(STATUS_CMD_ERROR);
     }
 
     // Read all data into a vec.
-    #[cfg(unix)]
     let mut fd_contents = Vec::with_capacity(usize::try_from(md.len()).unwrap());
-    #[cfg(unix)]
     loop {
         let mut buff = [0_u8; 4096];
 
@@ -1038,35 +1035,40 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
         }
     }
 
-    #[cfg(windows)]
-    let mut fd_contents = Vec::with_capacity(usize::try_from(md.len()).unwrap());
-    // Read all data into a vec.
-    #[cfg(windows)]
+    eval_read_input(parser, fd_contents, io)
+}
+
+/// Read non-interactively on Windows.
+///
+/// Windows handles (console, pipes, redirected files) do not all support `fstat`, and reading from
+/// a handle may return `ERROR_BROKEN_PIPE` at EOF, so this simply reads until EOF.
+#[cfg(windows)]
+fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
+    let mut fd_contents = Vec::new();
     loop {
         let mut buff = [0_u8; 4096];
-
         match fish_sys::read_blocked(fd, &mut buff) {
-            Ok(0) => {
-                // EOF.
-                break;
-            }
-            Ok(amt) => {
-                fd_contents.extend_from_slice(&buff[..amt]);
-            }
+            Ok(0) => break,
+            Ok(amt) => fd_contents.extend_from_slice(&buff[..amt]),
+            Err(fish_sys::Error::EINTR) => continue,
             Err(err) => {
-                if err == fish_sys::Error::EINTR {
-                    continue;
-                }
-                // Fatal error.
                 flog!(error, wgettext_fmt!("Unable to read input file: %s", err));
                 return Err(STATUS_CMD_ERROR);
             }
         }
     }
+    eval_read_input(parser, fd_contents, io)
+}
 
+/// Decode the bytes read by `read_ni` and evaluate them.
+fn eval_read_input(
+    parser: &mut Parser,
+    mut fd_contents: Vec<u8>,
+    io: &IoChain,
+) -> Result<(), ErrorCode> {
     let mut s = bytes2wcstring(&fd_contents);
-
     // Eagerly deallocate to save memory.
+    fd_contents.clear();
     drop(fd_contents);
 
     // Swallow a BOM (issue #1518).

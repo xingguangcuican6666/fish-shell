@@ -10,15 +10,15 @@ use crate::{
     redirection::{RedirectionMode, RedirectionSpecList},
     wutil::{perror_io, perror_nix, unescape_bytes_and_write_to_fd, wdirname, wstat},
 };
+#[cfg(windows)]
+use fish_common::STDOUT_FILENO;
+#[cfg(windows)]
+use fish_sys::{Error as WinError, Mode, OFlag};
 use fish_widestring::{bytes2wcstring, wcs2bytes};
 #[cfg(not(windows))]
 use libc::STDOUT_FILENO;
-#[cfg(windows)]
-use fish_common::STDOUT_FILENO;
 #[cfg(not(windows))]
 use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
-#[cfg(windows)]
-use fish_sys::{Error as WinError, OFlag, Mode};
 
 /// Whether `err` is an interrupt (which fish treats as a cancellation on Unix).
 #[cfg(not(windows))]
@@ -41,10 +41,10 @@ fn is_eexist(err: &nix::Error) -> bool {
 fn is_eexist(_err: &WinError) -> bool {
     false
 }
-#[cfg(unix)]
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 #[cfg(windows)]
 use fish_sys::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::{
     fs::File,
     io,
@@ -484,7 +484,7 @@ impl IoBuffer {
 
         // We want to swallow EINTR only; in particular EAGAIN needs to be returned back to the caller.
         loop {
-            let amt = fish_sys::read_blocked(fd.as_raw_fd(), &mut bytes);
+            let amt = fish_sys::read_nonblocking(fd.as_raw_fd(), &mut bytes);
             match amt {
                 Ok(amt) => {
                     if amt != 0 {

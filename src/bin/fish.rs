@@ -52,14 +52,14 @@ use fish::{
     topic_monitor,
     wutil::waccess,
 };
-use fish_common::{escape, save_term_foreground_process_group};
-use fish_widestring::{bytes2wcstring, osstr2wcstring};
-#[cfg(unix)]
-use fish_widestring::wcs2bytes;
-#[cfg(unix)]
-use libc::{STDERR_FILENO, STDIN_FILENO};
 #[cfg(windows)]
 use fish_common::{STDERR_FILENO, STDIN_FILENO};
+use fish_common::{escape, save_term_foreground_process_group};
+#[cfg(unix)]
+use fish_widestring::wcs2bytes;
+use fish_widestring::{bytes2wcstring, osstr2wcstring};
+#[cfg(unix)]
+use libc::{STDERR_FILENO, STDIN_FILENO};
 #[cfg(unix)]
 use nix::{
     sys::resource::{UsageWho, getrusage},
@@ -78,6 +78,10 @@ fn isatty(fd: i32) -> bool {
 }
 #[cfg(windows)]
 use fish_sys::windows::isatty;
+#[cfg(unix)]
+use std::os::unix::prelude::*;
+#[cfg(windows)]
+use std::os::windows::io::IntoRawHandle as _;
 use std::{
     env,
     ffi::OsString,
@@ -86,10 +90,6 @@ use std::{
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
-#[cfg(unix)]
-use std::os::unix::prelude::*;
-#[cfg(windows)]
-use std::os::windows::io::IntoRawHandle as _;
 
 /// Convert a command-line argument (a fish string) to an `OsString`.
 #[cfg(unix)]
@@ -110,9 +110,12 @@ fn script_path_osstr(s: &wstr) -> OsString {
 }
 
 /// Convert a script filename (as given on the command line) to an `OsStr` for opening.
+///
+/// The name arrives in fish's virtual-root form (`/c/foo.fish`), which `File::open` cannot use;
+/// Win32 needs the drive form (`C:\foo.fish`).
 #[cfg(windows)]
 fn script_path_osstr(s: &wstr) -> OsString {
-    fish_widestring::wcs2osstring(&s.to_owned())
+    fish_widestring::wcs2osstring(&fish_sys::path::to_native(s))
 }
 
 /// Move an opened script file into the high fd range so it does not collide with user
@@ -316,7 +319,9 @@ fn fish_parse_opt(args: &mut [WString], opts: &mut FishCmdOpts) -> ControlFlow<i
     while let Some(c) = w.next_opt() {
         match c {
             'c' => opts.batch_cmds.push(arg_to_osstring(w.woptarg.unwrap())),
-            'C' => opts.postconfig_cmds.push(arg_to_osstring(w.woptarg.unwrap())),
+            'C' => opts
+                .postconfig_cmds
+                .push(arg_to_osstring(w.woptarg.unwrap())),
             'd' => {
                 activate_flog_categories_by_pattern(w.woptarg.unwrap());
                 for cat in flog::categories::all_categories() {
@@ -479,7 +484,9 @@ fn throwing_main() -> i32 {
                 #[cfg(unix)]
                 set_flog_file_fd(dbg_file.into_raw_fd());
                 #[cfg(windows)]
-                set_flog_file_fd(fish_sys::windows::track_handle(dbg_file.into_raw_handle() as _).unwrap_or(-1));
+                set_flog_file_fd(
+                    fish_sys::windows::track_handle(dbg_file.into_raw_handle() as _).unwrap_or(-1),
+                );
             }
             Err(e) => {
                 let debug_path_string = format!("{debug_path:?}");
@@ -639,18 +646,22 @@ fn throwing_main() -> i32 {
                     let _filename_push = parser
                         .current_filename
                         .scoped_replace(Some(Arc::new(filename.to_owned())));
-                    res = reader_read(parser, {
-                        #[cfg(unix)]
+                    res = reader_read(
+                        parser,
                         {
-                            f.as_raw_fd()
-                        }
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::io::AsRawHandle as _;
-                            fish_sys::windows::track_handle(f.as_raw_handle() as _)
-                                .unwrap_or(-1)
-                        }
-                    }, &IoChain::new());
+                            #[cfg(unix)]
+                            {
+                                f.as_raw_fd()
+                            }
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::io::AsRawHandle as _;
+                                fish_sys::windows::track_handle(f.as_raw_handle() as _)
+                                    .unwrap_or(-1)
+                            }
+                        },
+                        &IoChain::new(),
+                    );
                     if res.is_err() {
                         flog!(
                             warning,

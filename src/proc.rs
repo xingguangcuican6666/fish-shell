@@ -2,6 +2,10 @@
 //! functions for tracking children. These functions do not themselves launch new processes,
 //! the exec library will call proc to create representations of the running jobs as needed.
 
+#[cfg(not(windows))]
+use crate::common::{WSL, is_windows_subsystem_for_linux};
+#[cfg(not(windows))]
+use crate::wutil::wbasename;
 use crate::{
     ast,
     env::Statuses,
@@ -20,15 +24,13 @@ use crate::{
     signal::{RawSignal, signal_set_handlers_once},
     topic_monitor::{self, GenerationsList, Topic},
 };
-#[cfg(not(windows))]
-use crate::common::{WSL, is_windows_subsystem_for_linux};
-#[cfg(not(windows))]
-use crate::wutil::wbasename;
 // Wait handles (`wait`, `--on-process-exit` bookkeeping) are built on Unix job control.
 #[cfg(not(windows))]
 use crate::wait_handle::{WaitHandle, WaitHandleRef, WaitHandleStore};
 #[cfg(not(windows))]
 use crate::wutil::perror_nix;
+#[cfg(windows)]
+use fish_common::STDOUT_FILENO;
 use fish_common::{Timepoint, escape, timef};
 use fish_widestring::ToWString;
 #[cfg(not(windows))]
@@ -37,8 +39,6 @@ use libc::{
     SIGSYS, SIGTTOU, STDOUT_FILENO, WCONTINUED, WEXITSTATUS, WIFCONTINUED, WIFEXITED, WIFSIGNALED,
     WIFSTOPPED, WNOHANG, WSTOPSIG, WTERMSIG, WUNTRACED,
 };
-#[cfg(windows)]
-use fish_common::STDOUT_FILENO;
 // Windows has no POSIX signals. These constants use the historical x86 Linux numbers so that
 // `$status` values for "killed" processes agree with the names in `crate::signal`.
 #[cfg(windows)]
@@ -65,6 +65,10 @@ const SIGSYS: i32 = 31;
 const SIGILL: i32 = 4;
 #[cfg(windows)]
 const SIGTTOU: i32 = 22;
+#[cfg(windows)]
+use crate::signal::RawSignal as Signal;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 #[cfg(not(windows))]
 use nix::{
     sys::{
@@ -73,12 +77,8 @@ use nix::{
     },
     unistd::{Pid as NullablePid, SysconfVar, getpgrp, sysconf},
 };
-#[cfg(windows)]
-use crate::signal::RawSignal as Signal;
 #[cfg(unix)]
 use std::os::fd::RawFd;
-#[cfg(windows)]
-use fish_sys::fd::RawFd;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     fs,
@@ -1022,10 +1022,19 @@ impl Job {
         if signal.code() != 9 {
             return true;
         }
-        // TODO(windows-port): terminate the processes (Job Object preferred). There is no
-        // implementation in `fish-sys` yet, so report success without doing anything.
-        let _ = self.external_procs();
-        true
+        // Kill the whole tree through the Job Object when there is one, then any stragglers.
+        let mut ok = true;
+        if let Some(job) = self.group().native_job() {
+            ok &= job.terminate(1).is_ok();
+        }
+        for p in self.external_procs() {
+            if let Some(pid) = p.pid()
+                && let Some(child) = take_native_child(pid)
+            {
+                ok &= child.terminate(1).is_ok();
+            }
+        }
+        ok
     }
 
     /// Send the specified signal to all processes in this job.
@@ -1266,9 +1275,8 @@ fn handle_child_status(job: &Job, proc: &Process, status: ProcStatus) {
                 // Windows has no signals to re-deliver.
                 #[cfg(not(windows))]
                 {
-                    let act =
-                        SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty())
-                            .into();
+                    let act = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty())
+                        .into();
 
                     unsafe {
                         libc::sigaction(sig, &act, std::ptr::null_mut());
@@ -1370,6 +1378,48 @@ fn reap_disowned_pids() {
 #[cfg(windows)]
 fn reap_disowned_pids() {}
 
+/// Native child processes launched on Windows, keyed by pid.
+///
+/// Windows has no `waitpid`, and fish only keeps the pid in [`Process`], so the process handle used
+/// for polling the exit code lives here. Entries are removed once the child is reaped.
+#[cfg(windows)]
+static NATIVE_CHILDREN: Mutex<Vec<(Pid, fish_sys::windows::Child)>> = Mutex::new(Vec::new());
+
+/// Record a natively spawned child so that it can be reaped later.
+#[cfg(windows)]
+pub fn register_native_child(pid: Pid, child: fish_sys::windows::Child) {
+    NATIVE_CHILDREN.lock().unwrap().push((pid, child));
+}
+
+/// Return the exit code of a registered child if it has exited, without removing it.
+#[cfg(windows)]
+fn native_child_exit_code(pid: Pid) -> Option<Option<u32>> {
+    let children = NATIVE_CHILDREN.lock().unwrap();
+    let (_, child) = children.iter().find(|(p, _)| *p == pid)?;
+    Some(child.try_exit_code())
+}
+
+/// Wait up to `timeout_ms` for any registered child to exit. Returns true if one did.
+#[cfg(windows)]
+fn native_child_signalled(timeout_ms: u32) -> bool {
+    let handle = {
+        let children = NATIVE_CHILDREN.lock().unwrap();
+        children.first().map(|(_, child)| child.handle())
+    };
+    let Some(handle) = handle else {
+        return false;
+    };
+    fish_sys::windows::wait_handle(handle, timeout_ms) == Some(0)
+}
+
+/// Remove a child from the registry, returning it if present.
+#[cfg(windows)]
+fn take_native_child(pid: Pid) -> Option<fish_sys::windows::Child> {
+    let mut children = NATIVE_CHILDREN.lock().unwrap();
+    let idx = children.iter().position(|(p, _)| *p == pid)?;
+    Some(children.remove(idx).1)
+}
+
 /// A list of pids that have been disowned. They are kept around until either they exit or
 /// we exit. Poll these from time-to-time to prevent zombie processes from happening (#5342).
 static DISOWNED_PIDS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
@@ -1407,8 +1457,32 @@ fn process_mark_finished_children(
         }
     }
 
+    // Windows has no SIGCHLD, so the topic monitor never reports a child exit. Poll the child
+    // handles instead; when blocking is allowed, wait (with a short timeout) for one of them and
+    // fall through to polling their exit codes.
+    // Do not wait on the topic monitor's semaphore when there are external processes: nothing
+    // posts to it when they exit, so it would block for a full poll timeout and never learn the
+    // child finished.
+    #[cfg(windows)]
+    let has_external = parser.jobs().iter().any(|j| {
+        j.processes()
+            .iter()
+            .any(|proc| proc.has_pid() && j.can_reap(proc))
+    });
+    #[cfg(windows)]
+    if has_external && block_ok {
+        let _ = native_child_signalled(10);
+    }
+
     // Now check for changes, optionally waiting.
-    if !topic_monitor::principal().check(&mut reapgens, block_ok) {
+    #[cfg(windows)]
+    let topic_block_ok = block_ok && !has_external;
+    #[cfg(not(windows))]
+    let topic_block_ok = block_ok;
+    let changed = topic_monitor::principal().check(&mut reapgens, topic_block_ok);
+    #[cfg(windows)]
+    let changed = changed || has_external;
+    if !changed {
         // Nothing changed.
         return;
     }
@@ -1489,6 +1563,36 @@ fn process_mark_finished_children(
                         "continued"
                     }
                 );
+            }
+        }
+    }
+
+    // Reap external processes launched natively on Windows.
+    #[cfg(windows)]
+    {
+        for j in parser.jobs() {
+            for proc in j.processes() {
+                if !proc.has_pid() || !j.can_reap(proc) {
+                    continue;
+                }
+                let pid = proc.pid().unwrap();
+                let Some(maybe_code) = native_child_exit_code(pid) else {
+                    continue;
+                };
+                let Some(code) = maybe_code else {
+                    continue;
+                };
+                take_native_child(pid);
+                let status = ProcStatus::from_exit_code(code as i32);
+                handle_child_status(j, proc, status);
+                flogf!(
+                    proc_reap_external,
+                    "Reaped external process '%s' (pid %d, status %d)",
+                    proc.argv0().unwrap(),
+                    pid,
+                    proc.status().status_value()
+                );
+                block_io.map(bufferfill_read_finished_process_output);
             }
         }
     }

@@ -84,6 +84,10 @@ pub struct JobGroup {
     /// The signal causing the group to cancel or `0` if none.
     /// Not using an `Option<Signal>` to be able to atomically load/store to this field.
     signal: AtomicI32,
+    /// The Job Object holding every process of this group, on Windows. It stands in for the
+    /// process group: killing it kills the whole tree (doc_internal/windows-port.md §4).
+    #[cfg(windows)]
+    native_job: OnceLock<Option<fish_sys::windows::JobObject>>,
 }
 
 impl JobGroup {
@@ -153,6 +157,15 @@ impl JobGroup {
     pub fn pgid(&self) -> Option<Pid> {
         self.pgid.get().copied()
     }
+
+    /// Return the Job Object for this group, creating it on first use. Returns `None` if the
+    /// system refuses to create one (for example when fish itself runs inside a job).
+    #[cfg(windows)]
+    pub fn native_job(&self) -> Option<&fish_sys::windows::JobObject> {
+        self.native_job
+            .get_or_init(|| fish_sys::windows::JobObject::new().ok())
+            .as_ref()
+    }
 }
 
 /// Basic thread-safe sorted vector of job ids currently in use.
@@ -218,6 +231,8 @@ impl JobGroup {
             signal: 0.into(),
             is_foreground: RelaxedAtomicBool::new(false),
             pgid: OnceLock::new(),
+            #[cfg(windows)]
+            native_job: OnceLock::new(),
         }
     }
 

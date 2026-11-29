@@ -8,6 +8,8 @@ use crate::flog::{flog, flogf};
 use crate::prelude::*;
 use crate::wutil::{normalize_path, path_normalize_for_cd, waccess, wdirname, wstat};
 use cfg_if::cfg_if;
+#[cfg(windows)]
+use fish_sys::windows::{AccessFlags, Error as Errno};
 #[cfg(unix)]
 use fish_widestring::wcs2zstring;
 use fish_widestring::{HOME_DIRECTORY, wcs2osstring};
@@ -15,8 +17,6 @@ use fish_widestring::{HOME_DIRECTORY, wcs2osstring};
 use nix::errno::Errno;
 #[cfg(unix)]
 use nix::unistd::{AccessFlags, access};
-#[cfg(windows)]
-use fish_sys::windows::{AccessFlags, Error as Errno};
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::prelude::*;
@@ -250,6 +250,23 @@ pub fn path_get_paths(cmd: &wstr, vars: &dyn Environment) -> Vec<WString> {
     paths
 }
 
+/// Windows: if `path` was found through a drive mapping or the command has no extension, return
+/// its native form. The paths fish resolves reference fish's virtual root (`/c/windows/...`), but
+/// `CreateProcessW` and other Win32 APIs need the real drive form.
+pub fn path_to_native_for_exec(path: &wstr) -> WString {
+    #[cfg(windows)]
+    {
+        let native = fish_sys::path::to_native(path);
+        // `CreateProcessW`'s `lpApplicationName` must be exactly the path of an executable image:
+        // unlike `SearchPath`, it does not apply `%PATHEXT%` to a name without an extension.
+        fish_sys::windows::resolve_executable(&native).unwrap_or(native)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
 /// Windows: if `path` names an existing file, return it unchanged. Otherwise try appending each
 /// extension in `%PATHEXT%` (e.g. `.exe`, `.cmd`, `.bat`), returning the first that exists.
 #[cfg(windows)]
@@ -281,6 +298,7 @@ fn path_get_path_core<S: AsRef<wstr>>(cmd: &wstr, pathsv: &[S]) -> GetPathResult
     let noent_res = GetPathResult::new(Some(Errno::ENOENT), WString::new());
     // Test if the given path can be executed.
     // Return 0 on success, an errno value on failure.
+    #[cfg(unix)]
     let test_path = |path: &wstr| -> Result<(), Errno> {
         // On Windows, `access()`-style checks and PATHEXT handling live in the executable
         // lookup; here we only verify that the candidate exists and is a file.
@@ -289,24 +307,28 @@ fn path_get_path_core<S: AsRef<wstr>>(cmd: &wstr, pathsv: &[S]) -> GetPathResult
             let narrow = wcs2zstring(path);
             access(narrow.as_c_str(), AccessFlags::X_OK)?;
         }
-        #[cfg(windows)]
-        waccess(path, AccessFlags::X_OK)?;
         #[cfg(unix)]
         let name = ::std::ffi::OsString::from_vec(wcs2zstring(path).into());
-        #[cfg(windows)]
-        let name: std::ffi::OsString = fish_widestring::wcs2osstring(&fish_sys::path::to_native(path));
         #[cfg(unix)]
         let Ok(md) = std::fs::metadata(&name) else {
             return Err(Errno::last());
         };
-        #[cfg(windows)]
-        let Ok(md) = std::fs::metadata(&name) else {
-            return Err(Errno::ENOENT);
-        };
+        #[cfg(unix)]
         if md.is_file() {
             Ok(())
         } else {
             Err(Errno::EACCES)
+        }
+    };
+
+    // Windows has no execute bit, and no PATHEXT lookup in `CreateProcessW`; apply PATHEXT here.
+    // A candidate that does not resolve to a file is simply not found.
+    #[cfg(windows)]
+    let test_path = |path: &wstr| -> Result<(), Errno> {
+        if windows_apply_pathext(path).is_some() {
+            Ok(())
+        } else {
+            Err(Errno::ENOENT)
         }
     };
 
@@ -323,9 +345,11 @@ fn path_get_path_core<S: AsRef<wstr>>(cmd: &wstr, pathsv: &[S]) -> GetPathResult
     // looking for a matching command.
     if cmd.contains('/') {
         #[cfg(windows)]
-        if let Some(found) = windows_apply_pathext(cmd) {
-            return GetPathResult::new(test_path(&found).err(), found);
-        }
+        return match windows_apply_pathext(cmd) {
+            Some(found) => GetPathResult::new(None, found),
+            None => GetPathResult::new(Some(Errno::ENOENT), cmd.to_owned()),
+        };
+        #[cfg(not(windows))]
         return GetPathResult::new(test_path(cmd).err(), cmd.to_owned());
     }
 
