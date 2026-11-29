@@ -597,13 +597,14 @@ pub fn wstr_offset_in(cursor: &wstr, base: &wstr) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        normalize_path, unescape_bytes_and_write_to_fd, wbasename, wdirname, wstr_offset_in,
-    };
+    #[cfg(unix)]
+    use super::unescape_bytes_and_write_to_fd;
+    use super::{normalize_path, wbasename, wdirname, wstr_offset_in};
     #[cfg(not(unix))]
     use crate::prelude::*;
     #[cfg(unix)]
     use crate::{prelude::*, tests::prelude::*};
+    #[cfg(unix)]
     use fish_widestring::bytes2wcstring;
     #[cfg(unix)]
     use rand::RngExt as _;

@@ -86,6 +86,7 @@ impl TextStyling {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn all_set(&self) -> bool {
         (self.underline_style != ResettableStyle::Unchanged)
             && (self.italics != ResettableStyle::Unchanged)
@@ -126,6 +127,7 @@ impl TextStyling {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub const fn underline_style(self) -> ResettableStyle<UnderlineStyle> {
         self.underline_style
     }
@@ -177,6 +179,7 @@ impl TextFace {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn all_set(&self) -> bool {
         !self.fg.is_none()
             && !self.bg.is_none()

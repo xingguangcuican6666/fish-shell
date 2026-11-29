@@ -95,6 +95,7 @@ impl DirEntry {
 
     /// Return the type of this entry if it is already available, otherwise none().
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     fn fast_type(&self) -> Option<DirEntryType> {
         self.typ.get()
     }
@@ -103,6 +104,7 @@ impl DirEntry {
     /// yet (e.g. this is a symlink, whose target type can only be learned by following it,
     /// i.e. calling stat()).
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     fn is_dir_fast(&self) -> Option<bool> {
         self.typ.get().map(|t| t == DirEntryType::Dir)
     }

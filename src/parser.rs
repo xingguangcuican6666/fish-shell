@@ -1512,24 +1512,37 @@ pub enum LoopStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{CancelBehavior, Parser};
+    use super::Parser;
     use crate::{
         ast::{self, Ast, JobList, Kind, Node, Traversal, is_same_node},
-        env::EnvStack,
         expand::ExpandFlags,
-        io::{IoBufferfill, IoChain},
+        io::IoChain,
         parse_constants::{
             ParseErrorCode, ParseIssue, ParseTokenType, ParseTreeFlags, StatementDecoration,
         },
         parse_util::{detect_errors_in_argument, detect_parse_errors},
         prelude::*,
-        reader::{fake_scoped_reader, reader_reset_interrupted},
-        signal::{signal_clear_cancel, signal_reset_handlers, signal_set_handlers},
         tests::prelude::*,
+    };
+    #[cfg(unix)]
+    use super::CancelBehavior;
+    #[cfg(unix)]
+    use crate::{
+        env::EnvStack,
+        reader::reader_reset_interrupted,
+        signal::signal_clear_cancel,
     };
     use fish_wcstringutil::join_strings;
     use fish_widestring::str2wcstring;
+    #[cfg(unix)]
+    use crate::io::IoBufferfill;
+    #[cfg(unix)]
+    use crate::reader::fake_scoped_reader;
+    #[cfg(unix)]
+    use crate::signal::{signal_reset_handlers, signal_set_handlers};
+    #[cfg(unix)]
     use libc::SIGINT;
+    #[cfg(unix)]
     use std::time::Duration;
     #[test]
     #[serial]
