@@ -802,8 +802,8 @@ pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
     };
     // A writer that has closed its end makes the peek fail; that is EOF once nothing is buffered.
     // Zero bytes with a live writer means "wait", not EOF.
+    let mut avail = 0u32;
     loop {
-        let mut avail = 0u32;
         let peek_ok = peek(&mut avail);
         if peek_ok == 0 {
             return Ok(0);
