@@ -790,7 +790,6 @@ pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
         return read_nonblocking(fd, buf);
     }
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-    let mut avail = 0u32;
     let peek = |avail: &mut u32| unsafe {
         PeekNamedPipe(
             handle,
@@ -801,17 +800,25 @@ pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
             std::ptr::null_mut(),
         )
     };
-    if peek(&mut avail) == 0 {
-        // The write end is gone.
-        return Ok(0);
-    }
-    if avail == 0 {
-        if wait_readable(fd, PIPE_POLL_TIMEOUT_MS) != Ok(true) {
-            return Err(Error::EWOULDBLOCK);
-        }
-        // Re-check; the data may have been consumed by someone else in the meantime.
-        if peek(&mut avail) == 0 {
+    // A writer that has closed its end makes the peek fail; that is EOF once nothing is buffered.
+    // Zero bytes with a live writer means "wait", not EOF.
+    loop {
+        let mut avail = 0u32;
+        let peek_ok = peek(&mut avail);
+        if peek_ok == 0 {
             return Ok(0);
+        }
+        if avail > 0 {
+            break;
+        }
+        match wait_readable(fd, PIPE_POLL_TIMEOUT_MS) {
+            Ok(_) => continue,
+            Err(Error::EINTR) => continue,
+            Err(Error::EWOULDBLOCK) => {
+                // The writer is gone but the peek did not fail: nothing more will ever arrive.
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
         }
     }
     // Never ask for more than is available: a pipe read with a larger buffer blocks until the
