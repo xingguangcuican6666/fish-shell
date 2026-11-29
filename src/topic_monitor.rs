@@ -24,11 +24,14 @@ use crate::fd_readable_set::{FdReadableSet, Timeout};
 use crate::fds::{self, AutoClosePipes, make_fd_nonblocking};
 use crate::flog::{FloggableDebug, flog};
 use fish_common::assert_sync;
+#[cfg(not(windows))]
 use fish_util::perror;
 use fish_widestring::WString;
+#[cfg(not(windows))]
 use nix::errno::Errno;
+#[cfg(not(windows))]
 use nix::unistd;
-use std::os::fd::AsRawFd as _;
+
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -177,8 +180,25 @@ mod unnamed_semaphore {
 }
 
 fn die(msg: &str) {
-    perror(msg);
+    #[cfg(not(windows))]
+    {
+        perror(msg, Errno::last());
+    }
+    #[cfg(windows)]
+    {
+        let _ = msg;
+        flog!(error, "operation failed");
+    }
     panic!("die");
+}
+
+/// Returns the raw fd of an owned fd on both platforms.
+fn fd_of(fd: &crate::fds::OwnedFd) -> crate::fds::RawFd {
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd as _;
+    #[cfg(windows)]
+    use fish_sys::fd::AsRawFd as _;
+    fd.as_raw_fd()
 }
 
 impl BinarySemaphore {
@@ -199,7 +219,7 @@ impl BinarySemaphore {
         // we'll never receive SIGCHLD and so deadlock. So if tsan is enabled, we mark our fd as
         // non-blocking (so reads will never block) and use select() to poll it.
         if cfg!(feature = "tsan") {
-            _ = make_fd_nonblocking(pipes.read.as_raw_fd());
+            _ = make_fd_nonblocking(fd_of(&pipes.read));
         }
 
         Self::Pipes(pipes)
@@ -213,12 +233,17 @@ impl BinarySemaphore {
             Self::Semaphore(sem) => sem.post(),
             Self::Pipes(pipes) => {
                 // Write exactly one byte.
+                #[cfg(not(windows))]
                 loop {
                     match unistd::write(&pipes.write, &[0]) {
                         Err(Errno::EINTR) => continue,
                         Err(_) => die("write"),
                         Ok(_) => break,
                     }
+                }
+                #[cfg(windows)]
+                if fish_sys::write_loop(fd_of(&pipes.write), &[0]).is_err() {
+                    die("write");
                 }
             }
         }
@@ -231,7 +256,7 @@ impl BinarySemaphore {
             #[cfg(target_os = "linux")]
             Self::Semaphore(sem) => sem.wait(),
             Self::Pipes(pipes) => {
-                let fd = pipes.read.as_raw_fd();
+                let fd = fd_of(&pipes.read);
                 // We must read exactly one byte.
                 loop {
                     // Under tsan our notifying pipe is non-blocking, so we would busy-loop on the read()
@@ -241,11 +266,19 @@ impl BinarySemaphore {
                         _ = FdReadableSet::is_fd_readable(fd, Timeout::Forever);
                     }
                     let mut ignored: u8 = 0;
+                    #[cfg(not(windows))]
                     match unistd::read(&pipes.read, std::slice::from_mut(&mut ignored)) {
                         Ok(1) => break,
                         Ok(_) => continue,
                         // EAGAIN should only be possible if TSAN workarounds have been applied
                         Err(Errno::EINTR) | Err(Errno::EAGAIN) => continue,
+                        Err(_) => die("read"),
+                    }
+                    #[cfg(windows)]
+                    match fish_sys::read_blocked(fd, std::slice::from_mut(&mut ignored)) {
+                        Ok(1) => break,
+                        Ok(0) => die("read"),
+                        Ok(_) => continue,
                         Err(_) => die("read"),
                     }
                 }

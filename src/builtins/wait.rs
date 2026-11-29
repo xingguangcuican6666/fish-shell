@@ -1,15 +1,42 @@
 use super::prelude::*;
+#[cfg(unix)]
 use crate::err_fmt;
+#[cfg(unix)]
 use crate::proc::{Job, Pid, proc_wait_any};
+#[cfg(unix)]
 use crate::signal::SigChecker;
+#[cfg(unix)]
 use crate::wait_handle::{WaitHandleRef, WaitHandleStore};
 
+/// The conventional exit status for an interrupt (128 + SIGINT). Windows `libc` has no `SIGINT`.
+#[cfg(unix)]
+const SIGINT_STATUS: i32 = 130;
+
+// The `wait` machinery is built on `crate::wait_handle`, which is Unix-only (it relies on
+// Unix job control). On Windows we keep the builtin registered but report that it is not
+// implemented yet.
+#[cfg(windows)]
+pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
+    let cmd = argv[0];
+    let opts = HelpOnlyCmdOpts::parse(argv, parser, streams)?;
+    if opts.print_help {
+        builtin_print_help(parser, streams, cmd);
+        return Ok(SUCCESS);
+    }
+    err_str!("wait is not supported on Windows yet")
+        .cmd(cmd)
+        .finish(streams);
+    Err(STATUS_CMD_ERROR)
+}
+
 /// Return true if we can wait on a job.
+#[cfg(unix)]
 fn can_wait_on_job(j: &Job) -> bool {
     j.is_constructed() && !j.is_foreground() && !j.is_stopped()
 }
 
 /// Return true if a wait handle matches a pid or a process name.
+#[cfg(unix)]
 fn wait_handle_matches(query: WaitHandleQuery, wh: &WaitHandleRef) -> bool {
     match query {
         WaitHandleQuery::Pid(pid) => wh.pid == pid,
@@ -18,10 +45,12 @@ fn wait_handle_matches(query: WaitHandleQuery, wh: &WaitHandleRef) -> bool {
 }
 
 /// Return true if all chars are numeric.
+#[cfg(unix)]
 fn iswnumeric(s: &wstr) -> bool {
     s.chars().all(|c| c.is_ascii_digit())
 }
 
+#[cfg(unix)]
 #[derive(Copy, Clone)]
 enum WaitHandleQuery<'a> {
     Pid(Pid),
@@ -31,6 +60,7 @@ enum WaitHandleQuery<'a> {
 /// Walk the list of jobs, looking for a process with the given pid or proc name.
 /// Append all matching wait handles to `handles`.
 /// Return true if we found a matching job (even if not waitable), false if not.
+#[cfg(unix)]
 fn find_wait_handles(
     query: WaitHandleQuery<'_>,
     parser: &mut Parser,
@@ -76,6 +106,7 @@ fn find_wait_handles(
     matched
 }
 
+#[cfg(unix)]
 fn get_all_wait_handles(parser: &Parser) -> Vec<WaitHandleRef> {
     // Get wait handles for reaped jobs.
     let mut result = parser.wait_handles().get_list();
@@ -95,6 +126,7 @@ fn get_all_wait_handles(parser: &Parser) -> Vec<WaitHandleRef> {
     result
 }
 
+#[cfg(unix)]
 fn is_completed(wh: &WaitHandleRef) -> bool {
     wh.is_completed()
 }
@@ -102,6 +134,7 @@ fn is_completed(wh: &WaitHandleRef) -> bool {
 /// Wait for the given wait handles to be marked as completed.
 /// If `any_flag` is set, wait for the first one; otherwise wait for all.
 /// Return a status code.
+#[cfg(unix)]
 fn wait_for_completion(
     parser: &mut Parser,
     whs: &[WaitHandleRef],
@@ -132,12 +165,13 @@ fn wait_for_completion(
             return Ok(SUCCESS);
         }
         if sigint.check() {
-            return Err(128 + libc::SIGINT);
+            return Err(128 + SIGINT_STATUS);
         }
         proc_wait_any(parser);
     }
 }
 
+#[cfg(unix)]
 pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
     let cmd = argv[0];
     let argc = argv.len();

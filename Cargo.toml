@@ -24,6 +24,7 @@ fish-color = { path = "crates/color" }
 fish-common = { path = "crates/common" }
 fish-fallback = { path = "crates/fallback" }
 fish-feature-flags = { path = "crates/feature-flags" }
+fish-sys = { path = "crates/fish-sys" }
 fish-fluent = { path = "crates/fluent" }
 fish-fluent-extraction = { path = "crates/fluent-extraction" }
 fish-gettext = { path = "crates/gettext" }
@@ -31,7 +32,7 @@ fish-gettext-extraction = { path = "crates/gettext-extraction" }
 fish-gettext-maps = { path = "crates/gettext-maps" }
 fish-gettext-mo-file-parser = { path = "crates/gettext-mo-file-parser" }
 fish-localization = { path = "crates/localization" }
-fish-printf = { path = "crates/printf", features = ["widestring"] }
+fish-printf = { path = "crates/printf", features = ["widestring", "fish-sys"] }
 fish-tempfile = { path = "crates/tempfile" }
 fish-util = { path = "crates/util" }
 fish-wcstringutil = { path = "crates/wcstringutil" }
@@ -129,6 +130,7 @@ fish-gettext = { workspace = true, optional = true }
 fish-gettext-extraction = { workspace = true, optional = true }
 fish-localization = { workspace = true, optional = true }
 fish-printf.workspace = true
+fish-sys.workspace = true
 fish-tempfile.workspace = true
 fish-util.workspace = true
 fish-wcstringutil.workspace = true

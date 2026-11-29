@@ -1,20 +1,37 @@
-use crate::{flog::flog, prelude::*, signal::signal_check_cancel, wutil::perror_nix};
+use crate::prelude::*;
+#[cfg(unix)]
+use crate::flog::flog;
+#[cfg(unix)]
+use crate::{signal::signal_check_cancel, wutil::perror_nix};
+#[cfg(unix)]
 use cfg_if::cfg_if;
+#[cfg(windows)]
+use fish_sys::fd::{AsRawFd, FromRawFd, IntoRawFd};
+#[cfg(unix)]
 use fish_util::perror;
+#[cfg(unix)]
 use fish_widestring::wcs2zstring;
+#[cfg(unix)]
 use libc::{F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_NONBLOCK, c_int};
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag};
+#[cfg(windows)]
+use fish_sys::{Mode, OFlag};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+#[cfg(unix)]
+pub use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
+#[cfg(windows)]
+pub use fish_sys::fd::{BorrowedFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::ffi::CStr;
 use std::{
-    ffi::CStr,
     fs::File,
     io,
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
-    os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
-        unix::prelude::*,
-    },
 };
 
 localizable_consts!(
@@ -40,6 +57,7 @@ pub struct AutoClosePipes {
 
 /// Construct a pair of connected pipes, set to close-on-exec.
 /// Return None on fd exhaustion.
+#[cfg(unix)]
 pub fn make_autoclose_pipes() -> nix::Result<AutoClosePipes> {
     #[allow(unused_mut, unused_assignments)]
     let mut already_cloexec = false;
@@ -61,7 +79,7 @@ pub fn make_autoclose_pipes() -> nix::Result<AutoClosePipes> {
                 }
                 Err(err) => {
                     flog!(warning, PIPE_ERROR.localize());
-                    perror("pipe2");
+                    perror("pipe2", err);
                     return Err(err);
                 }
             };
@@ -70,7 +88,7 @@ pub fn make_autoclose_pipes() -> nix::Result<AutoClosePipes> {
                 Ok(pipes) => pipes,
                 Err(err) => {
                     flog!(warning, PIPE_ERROR.localize());
-                    perror("pipe");
+                    perror("pipe", err);
                     return Err(err);
                 }
             };
@@ -96,6 +114,7 @@ pub fn make_autoclose_pipes() -> nix::Result<AutoClosePipes> {
 /// setting it again.
 /// Return the fd, which always has CLOEXEC set; or an invalid fd on failure, in
 /// which case an error will have been printed, and the input fd closed.
+#[cfg(unix)]
 pub fn heightenize_fd(fd: OwnedFd, input_has_cloexec: bool) -> nix::Result<OwnedFd> {
     let raw_fd = fd.as_raw_fd();
 
@@ -116,6 +135,7 @@ pub fn heightenize_fd(fd: OwnedFd, input_has_cloexec: bool) -> nix::Result<Owned
 }
 
 /// Sets CLOEXEC on a given fd according to the value of `should_set`.
+#[cfg(unix)]
 pub fn set_cloexec(fd: RawFd, should_set: bool /* = true */) -> c_int {
     // Note we don't want to overwrite existing flags like O_NONBLOCK which may be set. So fetch the
     // existing flags and modify them.
@@ -136,8 +156,37 @@ pub fn set_cloexec(fd: RawFd, should_set: bool /* = true */) -> c_int {
     }
 }
 
+/// Construct a pair of connected pipes, set to close-on-exec.
+/// On Windows there is no CLOEXEC: the pseudo-fd table keeps the fd private to fish, and children
+/// only inherit handles that the launch code explicitly passes on.
+#[cfg(windows)]
+pub fn make_autoclose_pipes() -> fish_sys::Result<AutoClosePipes> {
+    let (read, write) = fish_sys::pipe()?;
+    Ok(AutoClosePipes {
+        read: unsafe { OwnedFd::from_raw_fd(read) },
+        write: unsafe { OwnedFd::from_raw_fd(write) },
+    })
+}
+
+/// Windows version of open(): the returned file owns a new pseudo-fd, which never reaches
+/// children unless the redirection code passes it along explicitly, so there is no close-on-exec
+/// flag to set.
+#[cfg(windows)]
+pub fn wopen_cloexec(pathname: &wstr, flags: OFlag, mode: Mode) -> fish_sys::Result<File> {
+    let fd = fish_sys::open(pathname, flags, mode)?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Windows version of open_dir(): directory handles are only used for their identity (file ids).
+#[cfg(windows)]
+pub fn wopen_dir(pathname: &wstr, _flags: OFlag) -> fish_sys::Result<OwnedFd> {
+    let fd = fish_sys::open_dir(pathname)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Wide character version of open() that also sets the close-on-exec flag (atomically when
 /// possible).
+#[cfg(unix)]
 pub fn wopen_cloexec(
     pathname: &wstr,
     flags: OFlag,
@@ -147,6 +196,7 @@ pub fn wopen_cloexec(
 }
 
 /// Narrow versions of wopen_cloexec().
+#[cfg(unix)]
 pub fn open_cloexec(path: &CStr, flags: OFlag, mode: nix::sys::stat::Mode) -> nix::Result<File> {
     // Port note: the C++ version of this function had a fallback for platforms where
     // O_CLOEXEC is not supported, using fcntl. In 2023, this is no longer needed.
@@ -173,8 +223,14 @@ pub fn open_cloexec(path: &CStr, flags: OFlag, mode: nix::sys::stat::Mode) -> ni
 /// `fchdir` or `openat`, not for `readdir`. The read permission is not checked,
 /// and the x permission is checked on opening. Not all platforms have this,
 /// so we fall back to O_PATH or O_RDONLY according to the platform.
+#[cfg(unix)]
 pub use o_search::BEST_O_SEARCH;
 
+/// Windows has no O_PATH/O_SEARCH: a directory handle is only wanted for its file identity.
+#[cfg(windows)]
+pub const BEST_O_SEARCH: OFlag = OFlag::O_DIRECTORY;
+
+#[cfg(unix)]
 mod o_search {
     use super::OFlag;
     /// On macOS we have O_SEARCH, which is defined as O_EXEC | O_DIRECTORY,
@@ -204,28 +260,32 @@ mod o_search {
 
 /// Wide character version of open_dir() that also sets the close-on-exec flag (atomically when
 /// possible).
+#[cfg(unix)]
 pub fn wopen_dir(pathname: &wstr, flags: OFlag) -> nix::Result<OwnedFd> {
     open_dir(wcs2zstring(pathname).as_c_str(), flags)
 }
 
 /// Narrow version of wopen_dir().
+#[cfg(unix)]
 pub fn open_dir(path: &CStr, flags: OFlag) -> nix::Result<OwnedFd> {
     let mode = nix::sys::stat::Mode::empty();
     open_cloexec(path, flags | OFlag::O_DIRECTORY, mode).map(OwnedFd::from)
 }
 
 /// Close a file descriptor `fd`, retrying on EINTR.
+#[cfg(unix)]
 pub fn exec_close(fd: RawFd) {
     assert!(fd >= 0, "Invalid fd");
     while unsafe { libc::close(fd) } == -1 {
         if Errno::last() != Errno::EINTR {
-            perror("close");
+            perror("close", Errno::last());
             break;
         }
     }
 }
 
 /// Mark an fd as nonblocking
+#[cfg(unix)]
 pub fn make_fd_nonblocking(fd: RawFd) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, F_GETFL, 0) };
     let nonblocking = (flags & O_NONBLOCK) == O_NONBLOCK;
@@ -239,6 +299,7 @@ pub fn make_fd_nonblocking(fd: RawFd) -> std::io::Result<()> {
 }
 
 /// Mark an fd as blocking
+#[cfg(unix)]
 pub fn make_fd_blocking(fd: RawFd) -> Result<(), io::Error> {
     let flags = unsafe { libc::fcntl(fd, F_GETFL, 0) };
     let nonblocking = (flags & O_NONBLOCK) == O_NONBLOCK;
@@ -248,6 +309,19 @@ pub fn make_fd_blocking(fd: RawFd) -> Result<(), io::Error> {
             _ => return Ok(()),
         };
     }
+    Ok(())
+}
+
+/// Windows version of make_fd_nonblocking(): the pseudo-fd table never blocks per fd, reads are
+/// made nonblocking by waiting on the handle first, so this is a no-op.
+#[cfg(windows)]
+pub fn make_fd_nonblocking(_fd: RawFd) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Windows version of make_fd_blocking(): counterpart of the above.
+#[cfg(windows)]
+pub fn make_fd_blocking(_fd: RawFd) -> Result<(), io::Error> {
     Ok(())
 }
 
@@ -323,7 +397,7 @@ impl std::io::Read for BorrowedFdFile {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{BorrowedFdFile, FIRST_HIGH_FD, make_autoclose_pipes};
     use crate::tests::prelude::*;

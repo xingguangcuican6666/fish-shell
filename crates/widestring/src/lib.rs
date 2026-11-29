@@ -7,11 +7,17 @@
 pub mod word_char;
 
 use std::{
-    ffi::{CStr, CString, OsStr, OsString},
-    iter,
-    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
-    slice,
+    ffi::{CStr, OsStr, OsString},
+    iter, slice,
 };
+
+#[cfg(unix)]
+use std::ffi::CString;
+
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+#[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 pub use widestring::{Utf32Str as wstr, Utf32String as WString, utf32str as L, utfstr::CharsUtf32};
 
 pub mod prelude {
@@ -146,6 +152,7 @@ pub fn wcs2bytes(input: impl IntoCharIter) -> Vec<u8> {
     result
 }
 
+#[cfg(unix)]
 pub fn wcs2osstring(input: &wstr) -> OsString {
     if input.is_empty() {
         return OsString::new();
@@ -156,8 +163,19 @@ pub fn wcs2osstring(input: &wstr) -> OsString {
     OsString::from_vec(result)
 }
 
+#[cfg(windows)]
+pub fn wcs2osstring(input: &wstr) -> OsString {
+    if input.is_empty() {
+        return OsString::new();
+    }
+
+    // Windows filenames are UTF-16; there is no notion of non-UTF-8 bytes.
+    OsString::from_wide(&wcs2utf16(input))
+}
+
 /// Same as [`wcs2bytes`]. Meant to be used when we need a zero-terminated string to feed legacy APIs.
 /// Note: if `input` contains any interior NUL bytes, the result will be truncated at the first!
+#[cfg(unix)]
 pub fn wcs2zstring(input: &wstr) -> CString {
     if input.is_empty() {
         return CString::default();
@@ -180,6 +198,34 @@ pub fn wcs2zstring(input: &wstr) -> CString {
             // Safety: We truncated after the first NUL
             unsafe { CString::from_vec_with_nul_unchecked(vec) }
         }
+    }
+}
+
+/// Same as [`wcs2zstring`], but returns a NUL-terminated UTF-16 buffer for Windows APIs.
+/// Note: if `input` contains any interior NUL, the result will be truncated at the first!
+#[cfg(windows)]
+pub fn wcs2zstring(input: &wstr) -> WZString {
+    let mut vec: Vec<u16> = input.chars().map(|c| c as u16).collect();
+    if let Some(pos) = vec.iter().position(|c| *c == 0) {
+        vec.truncate(pos);
+    }
+    vec.push(0);
+    WZString(vec)
+}
+
+/// A NUL-terminated UTF-16 buffer, suitable for Windows `...W` APIs.
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub struct WZString(Vec<u16>);
+
+#[cfg(windows)]
+impl WZString {
+    pub fn as_wide_ptr(&self) -> *const u16 {
+        self.0.as_ptr()
+    }
+
+    pub fn as_wide_slice(&self) -> &[u16] {
+        &self.0
     }
 }
 
@@ -231,21 +277,27 @@ pub fn decode_byte_from_char(c: char) -> Option<u8> {
 /// A trait to make it more convenient to pass ascii/Unicode strings to functions that can take
 /// non-Unicode values. The result is nul-terminated and can be passed to OS functions.
 ///
+/// On Unix the result is a [`CString`] (UTF-8 bytes). On Windows the result is a [`WZString`]
+/// (UTF-16), since Windows APIs take UTF-16 strings.
+///
 /// This is only implemented for owned types where an owned instance will skip allocations (e.g.
 /// `CString` can return `self`) but not implemented for owned instances where a new allocation is
 /// always required (e.g. implemented for `&wstr` but not `WideString`) because you might as well be
 /// left with the original item if we're going to allocate from scratch in all cases.
+#[cfg(unix)]
 pub trait ToCString {
     /// Correctly convert to a nul-terminated [`CString`] that can be passed to OS functions.
     fn to_cstring(self) -> CString;
 }
 
+#[cfg(unix)]
 impl ToCString for CString {
     fn to_cstring(self) -> CString {
         self
     }
 }
 
+#[cfg(unix)]
 impl ToCString for &CStr {
     fn to_cstring(self) -> CString {
         self.to_owned()
@@ -255,6 +307,7 @@ impl ToCString for &CStr {
 /// Safely converts from `&wstr` to a `CString` to a nul-terminated `CString` that can be passed to
 /// OS functions, taking into account non-Unicode values that have been shifted into the private-use
 /// range by using [`wcs2zstring()`].
+#[cfg(unix)]
 impl ToCString for &wstr {
     /// The wide string may contain non-Unicode bytes mapped to the private-use Unicode range, so we
     /// have to use [`wcs2zstring()`](self::wcs2zstring) to convert it correctly.
@@ -266,6 +319,7 @@ impl ToCString for &wstr {
 /// Safely converts from `&WString` to a nul-terminated `CString` that can be passed to OS
 /// functions, taking into account non-Unicode values that have been shifted into the private-use
 /// range by using [`wcs2zstring()`].
+#[cfg(unix)]
 impl ToCString for &WString {
     fn to_cstring(self) -> CString {
         self.as_utfstr().to_cstring()
@@ -273,6 +327,7 @@ impl ToCString for &WString {
 }
 
 /// Convert a (probably ascii) string to CString that can be passed to OS functions.
+#[cfg(unix)]
 impl ToCString for Vec<u8> {
     fn to_cstring(mut self) -> CString {
         self.push(b'\0');
@@ -281,6 +336,7 @@ impl ToCString for Vec<u8> {
 }
 
 /// Convert a (probably ascii) string to nul-terminated CString that can be passed to OS functions.
+#[cfg(unix)]
 impl ToCString for &[u8] {
     fn to_cstring(self) -> CString {
         CString::new(self).unwrap()
@@ -572,15 +628,78 @@ pub fn cstr2wcstring<C: AsRef<CStr>>(input: C) -> WString {
 }
 
 pub fn osstr2wcstring<O: AsRef<OsStr>>(input: O) -> WString {
-    bytes2wcstring(input.as_ref().as_bytes())
+    #[cfg(unix)]
+    {
+        bytes2wcstring(input.as_ref().as_bytes())
+    }
+    #[cfg(windows)]
+    {
+        utf16_2wcstring(&input.as_ref().encode_wide().collect::<Vec<_>>())
+    }
+}
+
+/// Convert a wide string to UTF-16 without any PUA escaping or NUL terminator.
+/// On Windows this is the correct representation for filenames and OS APIs.
+pub fn wcs2utf16(input: &wstr) -> Vec<u16> {
+    // `wstr` is UTF-32, so every `char` fits in a single UTF-16 code unit only up to 0xFFFF;
+    // code points above that must be encoded as surrogate pairs.
+    let mut out = Vec::with_capacity(input.len());
+    for c in input.chars() {
+        let mut buf = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut buf));
+    }
+    out
+}
+
+/// Convert a UTF-16 buffer (such as one returned by a Windows API) to a `WString`.
+///
+/// Unpaired surrogates are mapped into the private-use area so that they round-trip through
+/// [`wcs2utf16`], mirroring how [`bytes2wcstring`] handles invalid UTF-8.
+pub fn utf16_2wcstring(input: &[u16]) -> WString {
+    let mut out = WString::with_capacity(input.len());
+    let mut iter = input.iter().copied().enumerate().peekable();
+    while let Some((_idx, unit)) = iter.next() {
+        if (0xD800..0xDC00).contains(&unit) {
+            if let Some(&(_, low)) = iter.peek()
+                && (0xDC00..0xE000).contains(&low)
+            {
+                iter.next();
+                let c = 0x10000 + (((unit - 0xD800) as u32) << 10) + ((low - 0xDC00) as u32);
+                out.push(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
+                continue;
+            }
+            // Unpaired high surrogate.
+            out.push(encode_byte_to_char((unit & 0xFF) as u8));
+        } else if (0xDC00..0xE000).contains(&unit) {
+            // Unpaired low surrogate.
+            out.push(encode_byte_to_char((unit & 0xFF) as u8));
+        } else {
+            out.push(char::from_u32(unit as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+    out
 }
 
 /// # SAFETY
 ///
 /// `input` must point to a valid NUL-terminated string.
+#[cfg(unix)]
 pub unsafe fn charptr2wcstring(input: *const libc::c_char) -> WString {
     let input: &[u8] = unsafe { CStr::from_ptr(input).to_bytes() };
     bytes2wcstring(input)
+}
+
+/// # SAFETY
+///
+/// `input` must point to a valid NUL-terminated UTF-16 string.
+#[cfg(windows)]
+pub unsafe fn charptr2wcstring(input: *const u16) -> WString {
+    let mut len = 0usize;
+    while unsafe { *input.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { slice::from_raw_parts(input, len) };
+    utf16_2wcstring(slice)
 }
 
 /// Finds `needle` in a `haystack` and returns the index of the first matching element, if any.

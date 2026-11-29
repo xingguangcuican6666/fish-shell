@@ -4,10 +4,11 @@ use crate::flog::{flog, flogf};
 use crate::fs::{PotentialUpdate, lock_and_load, rewrite_via_temporary_file};
 use crate::path::{ValidatedPath, path_get_config};
 use crate::prelude::*;
-use crate::wutil::{FileId, file_id_for_file, file_id_for_path_narrow, wrealpath};
+use crate::wutil::{FileId, file_id_for_file, file_id_for_path, wrealpath};
 use fish_common::{UnescapeFlags, UnescapeStringStyle, unescape_string};
 use fish_wcstringutil::{LineIterator, join_strings};
-use fish_widestring::{decode_byte_from_char, wcs2zstring};
+use fish_widestring::decode_byte_from_char;
+
 use itertools::Itertools as _;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -41,7 +42,8 @@ enum UvarFormat {
 pub struct EnvUniversal {
     // Path that we save to. This is set in initialize(). If empty, initialize has not been called.
     vars_path: WString,
-    narrow_vars_path: CString,
+    /// NUL-terminated copy of `vars_path`, in the platform's narrow encoding.
+    narrow_vars_path: WString,
 
     // The table of variables.
     vars: VarTable,
@@ -346,7 +348,7 @@ impl EnvUniversal {
     }
 
     fn load_from_path(&mut self) -> Option<CallbackDataList> {
-        self.narrow_vars_path = wcs2zstring(&self.vars_path);
+        self.narrow_vars_path = self.vars_path.clone();
         self.load_from_path_narrow()
     }
 
@@ -354,7 +356,7 @@ impl EnvUniversal {
         // Check to see if the file is unchanged. We do this again in load_from_file, but this avoids
         // opening the file unnecessarily.
         if self.last_read_file_id.is_some() {
-            match file_id_for_path_narrow(&self.narrow_vars_path) {
+            match file_id_for_path(&self.narrow_vars_path) {
                 Ok(file_id) => {
                     if Some(file_id) == self.last_read_file_id {
                         flog!(uvar_file, "universal log sync elided based on fast stat()");

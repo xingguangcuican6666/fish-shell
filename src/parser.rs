@@ -11,7 +11,6 @@ use crate::{
     },
     event::{self, Event},
     expand::{ExpandFlags, expand_string, replace_home_directory_with_tilde},
-    fds::{BEST_O_SEARCH, open_dir},
     flog, flogf, function,
     io::IoChain,
     job_group::MaybeJobId,
@@ -28,19 +27,27 @@ use crate::{
     wait_handle::WaitHandleStore,
     wutil::perror_nix,
 };
+#[cfg(unix)]
+use crate::fds::{BEST_O_SEARCH, open_dir};
+#[cfg(windows)]
+use crate::fds::{BEST_O_SEARCH, OwnedFd, wopen_dir};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use assert_matches::assert_matches;
 use fish_common::{
     EscapeFlags, EscapeStringStyle, FilenameRef, ScopedCell, ScopedRefCell, escape_string,
 };
 use fish_util::get_time;
 use fish_widestring::{WExt as _, wcs2bytes};
+#[cfg(unix)]
 use libc::c_int;
+#[cfg(windows)]
+use std::os::raw::c_int;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::ops::DerefMut;
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -475,7 +482,20 @@ impl Parser {
             test_only_suppress_stderr: false,
         };
 
+        // Best-effort: remember the current working directory by its file id. This is used for
+        // `cd` optimizations; failure is not fatal (on Windows the handle is only good for its
+        // file identity, so there is nothing to lose).
+        #[cfg(unix)]
         match open_dir(c".", BEST_O_SEARCH) {
+            Ok(fd) => {
+                result.libdata_mut().cwd_fd = Some(Arc::new(fd));
+            }
+            Err(err) => {
+                perror_nix("Unable to open the current working directory", err);
+            }
+        }
+        #[cfg(windows)]
+        match wopen_dir(L!("."), BEST_O_SEARCH) {
             Ok(fd) => {
                 result.libdata_mut().cwd_fd = Some(Arc::new(fd));
             }
@@ -2224,6 +2244,7 @@ mod tests {
         assert_eq!(comps, &[L!("alpha"), L!("beta gamma"), L!("delta"),]);
     }
 
+    #[cfg(unix)]
     fn test_1_cancellation(parser: &mut Parser, src: &wstr) {
         let filler = IoBufferfill::create().unwrap();
         let delay = Duration::from_millis(100);
@@ -2252,6 +2273,7 @@ mod tests {
 
     #[test]
     #[serial]
+    #[cfg(unix)]
     fn test_cancellation() {
         test_init();
         let parser = &mut Parser::new(EnvStack::new(), CancelBehavior::Clear);

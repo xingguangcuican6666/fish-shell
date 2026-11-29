@@ -10,11 +10,12 @@ use crate::portable_atomic::AtomicU64;
 use crate::prelude::*;
 use crate::threads::is_forked_child;
 use crate::wutil::fish_wcstol_radix;
+#[cfg(unix)]
 use fish_widestring::wcs2zstring;
+#[cfg(unix)]
 use nix::sys::stat::{Mode, umask};
 use std::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::marker::PhantomData;
 use std::mem;
 use std::sync::LazyLock;
@@ -74,7 +75,10 @@ fn set_umask(list_val: &[WString]) -> EnvStackSetResult {
     }
     // Do not actually create a umask variable. On env_stack_t::get() it will be calculated.
     // We already checked that `mask` is in range 0..=0o777.
+    #[cfg(unix)]
     umask(Mode::from_bits(mask as libc::mode_t).unwrap());
+    #[cfg(not(unix))]
+    let _ = mask; // Windows has no umask; accept the value but do nothing with it.
     EnvStackSetResult::Ok
 }
 
@@ -511,12 +515,16 @@ impl EnvScopedImpl {
         );
 
         // Construct the export list: a list of strings of the form key=value.
-        let mut export_list: Vec<CString> = Vec::with_capacity(vals.len());
+        let mut export_list: Vec<crate::null_terminated_array::ZString> =
+            Vec::with_capacity(vals.len());
         for (key, val) in vals {
             let mut str = key;
             str.push('=');
             str.push_utfstr(&val.as_string());
+            #[cfg(unix)]
             export_list.push(wcs2zstring(&str));
+            #[cfg(windows)]
+            export_list.push(fish_widestring::wcs2zstring(&str));
         }
         Arc::new(OwningNullTerminatedArray::new(export_list))
     }

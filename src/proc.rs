@@ -4,7 +4,6 @@
 
 use crate::{
     ast,
-    common::{WSL, is_windows_subsystem_for_linux},
     env::Statuses,
     event::{self, Event},
     flog::{flog, flogf},
@@ -20,16 +19,53 @@ use crate::{
     redirection::RedirectionSpecList,
     signal::{RawSignal, signal_set_handlers_once},
     topic_monitor::{self, GenerationsList, Topic},
-    wait_handle::{WaitHandle, WaitHandleRef, WaitHandleStore},
-    wutil::{perror_nix, wbasename},
 };
+#[cfg(not(windows))]
+use crate::common::{WSL, is_windows_subsystem_for_linux};
+#[cfg(not(windows))]
+use crate::wutil::wbasename;
+// Wait handles (`wait`, `--on-process-exit` bookkeeping) are built on Unix job control.
+#[cfg(not(windows))]
+use crate::wait_handle::{WaitHandle, WaitHandleRef, WaitHandleStore};
+#[cfg(not(windows))]
+use crate::wutil::perror_nix;
 use fish_common::{Timepoint, escape, timef};
 use fish_widestring::ToWString;
+#[cfg(not(windows))]
 use libc::{
     EXIT_SUCCESS, SIG_IGN, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGINT, SIGPIPE, SIGQUIT, SIGSEGV,
     SIGSYS, SIGTTOU, STDOUT_FILENO, WCONTINUED, WEXITSTATUS, WIFCONTINUED, WIFEXITED, WIFSIGNALED,
     WIFSTOPPED, WNOHANG, WSTOPSIG, WTERMSIG, WUNTRACED,
 };
+#[cfg(windows)]
+use fish_common::STDOUT_FILENO;
+// Windows has no POSIX signals. These constants use the historical x86 Linux numbers so that
+// `$status` values for "killed" processes agree with the names in `crate::signal`.
+#[cfg(windows)]
+const EXIT_SUCCESS: i32 = 0;
+#[cfg(windows)]
+const SIG_IGN: usize = 1;
+#[cfg(windows)]
+const SIGINT: i32 = 2;
+#[cfg(windows)]
+const SIGQUIT: i32 = 3;
+#[cfg(windows)]
+const SIGABRT: i32 = 6;
+#[cfg(windows)]
+const SIGBUS: i32 = 7;
+#[cfg(windows)]
+const SIGFPE: i32 = 8;
+#[cfg(windows)]
+const SIGSEGV: i32 = 11;
+#[cfg(windows)]
+const SIGPIPE: i32 = 13;
+#[cfg(windows)]
+const SIGSYS: i32 = 31;
+#[cfg(windows)]
+const SIGILL: i32 = 4;
+#[cfg(windows)]
+const SIGTTOU: i32 = 22;
+#[cfg(not(windows))]
 use nix::{
     sys::{
         signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, killpg},
@@ -37,12 +73,17 @@ use nix::{
     },
     unistd::{Pid as NullablePid, SysconfVar, getpgrp, sysconf},
 };
+#[cfg(windows)]
+use crate::signal::RawSignal as Signal;
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     fs,
     io::Write as _,
     num::NonZeroU32,
-    os::fd::RawFd,
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -101,6 +142,14 @@ pub type ClockTicks = u64;
 /// Return clock ticks in seconds, or 0 on failure.
 /// This uses sysconf(_SC_CLK_TCK) to convert to seconds.
 pub fn clock_ticks_to_seconds(ticks: ClockTicks) -> f64 {
+    #[cfg(windows)]
+    {
+        // Windows has no `sysconf(_SC_CLK_TCK)`; jiffies are never collected there (see
+        // `proc_get_jiffies`), so there is nothing to convert.
+        let _ = ticks;
+        0.0
+    }
+    #[cfg(not(windows))]
     match sysconf(SysconfVar::CLK_TCK) {
         Ok(Some(clock_ticks_per_sec)) if clock_ticks_per_sec > 0 => {
             ticks as f64 / clock_ticks_per_sec as f64
@@ -126,15 +175,10 @@ impl ProcStatus {
         self.0.unwrap_or(0)
     }
 
-    /// Returns the `empty` field.
-    ///
-    /// If `empty` is `true` then there is no actual status to report (e.g. background or variable
-    /// assignment).
-    pub fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-
     /// Encode a return value `ret` and signal `sig` into a status value like waitpid() does.
+    /// On Windows there is no such encoding; the exit code is stored in the low byte and no
+    /// signal is ever recorded (`w_exitcode` below).
+    #[cfg(not(windows))]
     const fn w_exitcode(ret: i32, sig: i32) -> i32 {
         // This is W_EXITCODE(ret, sig), which libc does not expose on every target.
         // Either signal and then status, or status and then signal.
@@ -143,6 +187,18 @@ impl ProcStatus {
         } else {
             (ret << 8) | sig
         }
+    }
+    #[cfg(windows)]
+    const fn w_exitcode(ret: i32, _sig: i32) -> i32 {
+        (ret << 8) | 0
+    }
+
+    /// Returns the `empty` field.
+    ///
+    /// If `empty` is `true` then there is no actual status to report (e.g. background or variable
+    /// assignment).
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
     }
 
     /// Construct from a status returned from a waitpid call.
@@ -158,6 +214,7 @@ impl ProcStatus {
             or invalid builtin exit code!"
         );
 
+        #[cfg(not(windows))]
         const {
             let _zerocode = ProcStatus::w_exitcode(0, 0);
             assert!(
@@ -180,41 +237,91 @@ impl ProcStatus {
         ProcStatus::new(None)
     }
 
-    /// Return if we are stopped (as in SIGSTOP).
+    /// Return if we are stopped (as in SIGSTOP). Windows has no stopped processes.
     pub fn stopped(&self) -> bool {
-        WIFSTOPPED(self.status()) && (!cfg!(target_os = "netbsd") || !self.continued())
+        #[cfg(windows)]
+        {
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            WIFSTOPPED(self.status()) && (!cfg!(target_os = "netbsd") || !self.continued())
+        }
     }
 
     /// Return if we are continued (as in SIGCONT).
     pub fn continued(&self) -> bool {
-        WIFCONTINUED(self.status())
+        #[cfg(windows)]
+        {
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            WIFCONTINUED(self.status())
+        }
     }
 
     /// Return if we exited normally (not a signal).
     pub fn normal_exited(&self) -> bool {
-        WIFEXITED(self.status())
+        #[cfg(windows)]
+        {
+            // Everything with a status exited with a code; see `w_exitcode`.
+            self.0.is_some_and(|s| s & 0x7f == 0)
+        }
+        #[cfg(not(windows))]
+        {
+            WIFEXITED(self.status())
+        }
     }
 
-    /// Return if we exited because of a signal.
+    /// Return if we exited because of a signal. Never happens on Windows.
     pub fn signal_exited(&self) -> bool {
-        WIFSIGNALED(self.status())
+        #[cfg(windows)]
+        {
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            WIFSIGNALED(self.status())
+        }
     }
 
     pub fn stop_signal(&self) -> libc::c_int {
         assert!(self.stopped(), "Process is not signal stopped");
-        WSTOPSIG(self.status())
+        #[cfg(windows)]
+        {
+            unreachable!("Windows processes cannot be stopped")
+        }
+        #[cfg(not(windows))]
+        {
+            WSTOPSIG(self.status())
+        }
     }
 
     /// Return the signal code, given that we signal exited.
     pub fn signal_code(&self) -> libc::c_int {
         assert!(self.signal_exited(), "Process is not signal exited");
-        WTERMSIG(self.status())
+        #[cfg(windows)]
+        {
+            unreachable!("Windows processes cannot be signal-exited")
+        }
+        #[cfg(not(windows))]
+        {
+            WTERMSIG(self.status())
+        }
     }
 
     /// Return the exit code, given that we normal exited.
     pub fn exit_code(&self) -> u8 {
         assert!(self.normal_exited(), "Process is not normal exited");
-        u8::try_from(WEXITSTATUS(self.status())).unwrap()
+        #[cfg(windows)]
+        {
+            u8::try_from((self.status() >> 8) & 0xff).unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            u8::try_from(WEXITSTATUS(self.status())).unwrap()
+        }
     }
 
     /// Return if this status represents success.
@@ -285,6 +392,27 @@ impl InternalProc {
     }
 }
 
+/// The type of a raw process ID (`libc::pid_t` on Unix).
+#[cfg(windows)]
+pub type PidT = i32;
+#[cfg(not(windows))]
+pub type PidT = libc::pid_t;
+
+/// On Unix this aliases `nix`'s `Pid`; on Windows, where there is no `nix`, it is a local
+/// wrapper of the same shape (a non-zero `i32` process ID).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct NullablePid(pub i32);
+#[cfg(windows)]
+impl NullablePid {
+    pub fn from_raw(pid: i32) -> Self {
+        NullablePid(pid)
+    }
+    pub fn as_raw(&self) -> i32 {
+        self.0
+    }
+}
+
 /// A type-safe equivalent to [`libc::pid_t`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialOrd, PartialEq, Hash)]
 pub struct Pid(NonZeroU32);
@@ -304,7 +432,7 @@ impl Pid {
         self.0.get() as i32
     }
     #[inline(always)]
-    pub fn as_pid_t(&self) -> libc::pid_t {
+    pub fn as_pid_t(&self) -> PidT {
         #[allow(clippy::useless_conversion)]
         self.get().into()
     }
@@ -412,6 +540,7 @@ pub struct Process {
 
     // The wait handle. This is constructed lazily, and cached.
     // This may be null.
+    #[cfg(not(windows))]
     wait_handle: RefCell<Option<WaitHandleRef>>,
 }
 
@@ -538,6 +667,7 @@ impl Process {
     }
 
     /// Return the wait handle for the process, if it exists.
+    #[cfg(not(windows))]
     pub fn wait_handle(&self) -> Option<WaitHandleRef> {
         self.wait_handle.borrow().clone()
     }
@@ -553,6 +683,7 @@ impl Process {
     /// Create a wait handle for the process.
     /// As a process does not know its job ID, we pass it in.
     /// Note this will return null if the process is not waitable (has no pid).
+    #[cfg(not(windows))]
     pub fn make_wait_handle(&self, jid: InternalJobId) -> Option<WaitHandleRef> {
         let pid = self.pid()?;
         if self.wait_handle.borrow().is_none() {
@@ -857,7 +988,12 @@ impl Job {
     /// Return true on success, false if we failed to send the signal.
     pub fn resume(&self) -> bool {
         self.flags_mut().notified_of_stop = false;
-        if !self.signal(Signal::SIGCONT) {
+        // SIGCONT == 18 in the signal table used on Windows.
+        #[cfg(windows)]
+        let cont_signal = Signal::new(18);
+        #[cfg(not(windows))]
+        let cont_signal = Signal::SIGCONT;
+        if !self.signal(cont_signal) {
             flogf!(
                 proc_pgroup,
                 "Failed to send SIGCONT to procs in job %s",
@@ -875,8 +1011,35 @@ impl Job {
 
     /// Send the specified signal to all processes in this job.
     /// Return true on success, false on failure.
+    #[cfg(windows)]
     pub fn signal(&self, signal: Signal) -> bool {
-        if let Some(pgid) = self.group().pgid() {
+        // There are no process groups and no `killpg` on Windows. All that fish itself ever sends
+        // is SIGCONT/SIGHUP/SIGKILL during job control, none of which map onto anything here.
+        // SIGKILL does have a natural mapping (terminate every process), so keep that one.
+        // Whole-job termination will go through a Job Object once external processes can be
+        // launched (see doc_internal/windows-port.md section 4).
+        // SIGKILL == 9 in the signal table used on Windows (crate::signal).
+        if signal.code() != 9 {
+            return true;
+        }
+        // TODO(windows-port): terminate the processes (Job Object preferred). There is no
+        // implementation in `fish-sys` yet, so report success without doing anything.
+        let _ = self.external_procs();
+        true
+    }
+
+    /// Send the specified signal to all processes in this job.
+    /// Return true on success, false on failure.
+    #[cfg(not(windows))]
+    pub fn signal(&self, signal: Signal) -> bool {
+        let pgid = self.group().pgid();
+        self.signal_impl(signal, pgid)
+    }
+
+    /// The platform-specific part of [`Job::signal`].
+    #[cfg(not(windows))]
+    fn signal_impl(&self, signal: Signal, pgid: Option<Pid>) -> bool {
+        if let Some(pgid) = pgid {
             if let Err(err) = killpg(pgid.as_nullable_pid(), signal) {
                 perror_nix(&format!("killpg({pgid}, {})", signal.as_str()), err);
                 return false;
@@ -1100,13 +1263,20 @@ fn handle_child_status(job: &Job, proc: &Process, status: ProcStatus) {
                 job.group().cancel_with_signal(RawSignal::new(sig));
             } else if !event::is_signal_observed(sig) {
                 // Deliver the SIGINT or SIGQUIT signal to ourself since we're not interactive.
-                let act =
-                    SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty()).into();
+                // Windows has no signals to re-deliver.
+                #[cfg(not(windows))]
+                {
+                    let act =
+                        SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty())
+                            .into();
 
-                unsafe {
-                    libc::sigaction(sig, &act, std::ptr::null_mut());
-                    libc::kill(libc::getpid(), sig);
+                    unsafe {
+                        libc::sigaction(sig, &act, std::ptr::null_mut());
+                        libc::kill(libc::getpid(), sig);
+                    }
                 }
+                #[cfg(windows)]
+                let _ = sig;
             }
         }
     }
@@ -1120,6 +1290,15 @@ pub fn proc_wait_any(parser: &mut Parser) {
 }
 
 /// Send SIGHUP to the list `jobs`, excepting those which are in fish's pgroup.
+#[cfg(windows)]
+pub fn hup_jobs(jobs: &[Rc<Job>]) {
+    // Windows has no process groups and no SIGHUP. Jobs are not defined away here; terminating
+    // them is left to the Job Object based implementation (doc_internal/windows-port.md §4).
+    let _ = jobs;
+}
+
+/// Send SIGHUP to the list `jobs`, excepting those which are in fish's pgroup.
+#[cfg(not(windows))]
 pub fn hup_jobs(jobs: &[Rc<Job>]) {
     let fish_pgrp = getpgrp();
     let mut kill_list = Vec::new();
@@ -1167,6 +1346,7 @@ pub fn add_disowned_job(j: &Job) {
 }
 
 // Reap any pids in our disowned list that have exited. This is used to avoid zombies.
+#[cfg(not(windows))]
 fn reap_disowned_pids() {
     let mut disowned_pids = DISOWNED_PIDS.lock().unwrap();
     // Remove the pid/pgid if it has exited or an error occurs (presumably ECHILD because the child does not exist).
@@ -1184,6 +1364,12 @@ fn reap_disowned_pids() {
     );
 }
 
+/// Windows has no zombies to reap (it does not have the waitpid()/ECHILD model); the list is
+/// simply kept for bookkeeping until fish exits.
+/// TODO(windows-port): reap via `WaitForSingleObject` on the child handles.
+#[cfg(windows)]
+fn reap_disowned_pids() {}
+
 /// A list of pids that have been disowned. They are kept around until either they exit or
 /// we exit. Poll these from time-to-time to prevent zombie processes from happening (#5342).
 static DISOWNED_PIDS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
@@ -1191,7 +1377,11 @@ static DISOWNED_PIDS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
 /// See if any reapable processes have exited, and mark them accordingly.
 /// \param block_ok if no reapable processes have exited, block until one is (or until we receive a
 /// signal).
-fn process_mark_finished_children(parser: &mut Parser, block_ok: bool, block_io: Option<&IoChain>) {
+fn process_mark_finished_children(
+    parser: &mut Parser,
+    block_ok: bool,
+    #[cfg_attr(windows, allow(unused_variables))] block_io: Option<&IoChain>,
+) {
     // Get the exit and signal generations of all reapable processes.
     // The exit generation tells us if we have an exit; the signal generation allows for detecting
     // SIGHUP and SIGINT.
@@ -1227,6 +1417,10 @@ fn process_mark_finished_children(parser: &mut Parser, block_ok: bool, block_io:
     // Update the hup/int generations and reap any reapable processes.
     // We structure this as two loops for some simplicity.
     // First reap all pids.
+    // Windows has no SIGCHLD/ waitpid() model; external processes are reaped when their Job Object
+    // or process handle signals completion (doc_internal/windows-port.md §4), so this loop is
+    // Unix-only for now.
+    #[cfg(not(windows))]
     for j in parser.jobs() {
         for proc in j.processes() {
             // Check if it is an external proc (has a pid) and is reapable.
@@ -1347,6 +1541,7 @@ fn process_mark_finished_children(parser: &mut Parser, block_ok: bool, block_io:
     reap_disowned_pids();
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn bufferfill_read_finished_process_output(block_io: &IoChain) {
     let Some(stdout) = block_io.io_for_fd(STDOUT_FILENO) else {
         return;
@@ -1535,6 +1730,7 @@ fn remove_disowned_jobs(jobs: &mut Vec<Rc<Job>>) {
 
 /// Given that a job has completed, check if it may be wait'ed on; if so add it to the wait handle
 /// store. Then mark all wait handles as complete.
+#[cfg(not(windows))]
 fn save_wait_handle_for_completed_job(job: &Job, store: &mut WaitHandleStore) {
     assert!(job.is_completed(), "Job not completed");
     // Are we a background job?
@@ -1618,9 +1814,12 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
         completed_jobs.push(j.clone());
         false
     });
+    #[cfg(not(windows))]
     for j in completed_jobs {
         save_wait_handle_for_completed_job(&j, parser.mut_wait_handles());
     }
+    #[cfg(windows)]
+    let _ = completed_jobs;
 
     // Emit calls to fish_job_summary.
     let printed = summarize_jobs(parser, &jobs_to_summarize);

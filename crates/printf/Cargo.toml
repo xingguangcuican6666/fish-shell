@@ -9,6 +9,7 @@ license = "MIT"
 
 [dependencies]
 assert_matches.workspace = true
+fish-sys = { path = "../fish-sys", optional = true }
 libc.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true

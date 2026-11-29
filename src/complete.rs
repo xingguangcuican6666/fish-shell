@@ -33,7 +33,9 @@ use fish_wcstringutil::{
     StringFuzzyMatch, string_fuzzy_match_string, string_prefixes_string,
     string_suffixes_string_case_insensitive, strip_executable_suffix,
 };
-use fish_widestring::{WExt as _, charptr2wcstring};
+#[cfg(all(unix, not(target_os = "android")))]
+use fish_widestring::charptr2wcstring;
+use fish_widestring::WExt as _;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
@@ -43,9 +45,9 @@ use std::{
         Arc, LazyLock, Mutex, MutexGuard,
         atomic::{self, AtomicUsize},
     },
-    time::{Duration, Instant},
 };
-
+#[cfg(all(unix, not(target_os = "android")))]
+use std::time::{Duration, Instant};
 // Completion description strings, mostly for different types of files, such as sockets, block
 // devices, etc.
 //
@@ -54,6 +56,7 @@ use std::{
 
 localizable_consts!(
     /// Description for ~USER completion.
+    #[cfg(all(unix, not(target_os = "android")))]
     COMPLETE_USER_DESC "Home for %s"
 
     /// Description for short variables. The value is concatenated to this description.
@@ -1979,6 +1982,12 @@ impl<'ctx, 'parser> Completer<'ctx, 'parser> {
     ///
     /// Returns `false` if unable to complete, `true` otherwise
     fn try_complete_user(&mut self, s: &wstr) -> bool {
+        // Windows: enumerating accounts for `~USER` is not implemented yet.
+        #[cfg(windows)]
+        {
+            let _ = s;
+            return false;
+        }
         #[cfg(target_os = "android")]
         {
             // The getpwent() function does not exist on Android. A Linux user on Android isn't
@@ -1987,7 +1996,7 @@ impl<'ctx, 'parser> Completer<'ctx, 'parser> {
             // since every app is sandboxed and can't access each other.
             return false;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(unix, not(target_os = "android")))]
         {
             static SETPWENT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2788,7 +2797,8 @@ pub fn complete_get_wrap_targets(command: &wstr) -> Vec<WString> {
     wrappers.get(command).cloned().unwrap_or_default()
 }
 
-#[cfg(test)]
+// These tests rely on Unix user/path semantics and are not run on Windows.
+#[cfg(all(test, unix))]
 mod tests {
     use super::{
         ArgumentPolicy, CompleteFlags, CompleteOptionType, CompletionRequestOptions,

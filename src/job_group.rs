@@ -2,7 +2,10 @@ use crate::global_safety::RelaxedAtomicBool;
 use crate::prelude::*;
 use crate::proc::{JobGroupRef, Pid};
 use crate::signal::RawSignal;
+#[cfg(not(windows))]
 use nix::sys::termios::Termios;
+#[cfg(windows)]
+type Termios = ();
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

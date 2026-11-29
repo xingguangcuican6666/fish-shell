@@ -35,7 +35,7 @@ macro_rules! fprintf {
 macro_rules! printf {
     // Allow a `&str` or `&Utf32Str` as a format, and write to stdout.
     ($fmt:expr $(, $arg:expr)* $(,)?) => {
-        $crate::fprintf!(libc::STDOUT_FILENO, $fmt $(, $arg)*)
+        $crate::fprintf!(fish_common::STDOUT_FILENO, $fmt $(, $arg)*)
     }
 }
 
@@ -43,7 +43,7 @@ macro_rules! printf {
 macro_rules! eprintf {
     // Allow a `&str` or `&Utf32Str` as a format, and write to stderr.
     ($fmt:expr $(, $arg:expr)* $(,)?) => {
-        fprintf!(libc::STDERR_FILENO, $fmt $(, $arg)*)
+        $crate::fprintf!(fish_common::STDERR_FILENO, $fmt $(, $arg)*)
     }
 }
 

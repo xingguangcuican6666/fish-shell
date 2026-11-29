@@ -2,8 +2,14 @@ use crate::prelude::*;
 use crate::wildcard::wildcard_match;
 use crate::{parse_util::unescape_wildcards, wutil::unescape_bytes_and_write_to_fd};
 use fish_widestring::wcs2bytes;
+#[cfg(unix)]
 use libc::c_int;
+#[cfg(windows)]
+#[allow(non_camel_case_types)]
+type c_int = i32;
+#[cfg(unix)]
 use nix::unistd;
+#[cfg(unix)]
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -196,8 +202,16 @@ macro_rules! default_flog_impls_lifetimes {
 }
 
 default_flog_impls! {
-    String, &str, u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64, bool, char, std::io::Error, nix::errno::Errno, std::backtrace::Backtrace, crate::key::Key
+    String, &str, u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64, bool, char, std::io::Error, std::backtrace::Backtrace, crate::key::Key
 }
+#[cfg(unix)]
+impl FloggableDisplay for nix::errno::Errno {}
+#[cfg(unix)]
+impl<'a> FloggableDisplay for &'a nix::errno::Errno {}
+#[cfg(windows)]
+impl FloggableDisplay for fish_sys::Error {}
+#[cfg(windows)]
+impl<'a> FloggableDisplay for &'a fish_sys::Error {}
 default_flog_impls_lifetimes! {
     std::path::Display<'a>, std::borrow::Cow<'a, str>
 }
@@ -214,7 +228,14 @@ pub fn flog_impl(s: &[u8]) {
     if fd < 0 {
         return;
     }
-    _ = unistd::write(unsafe { BorrowedFd::borrow_raw(fd) }, s);
+    #[cfg(unix)]
+    {
+        _ = unistd::write(unsafe { BorrowedFd::borrow_raw(fd) }, s);
+    }
+    #[cfg(windows)]
+    {
+        _ = fish_sys::write_loop(fd, s);
+    }
 }
 
 /// The entry point for flogging.
@@ -292,7 +313,10 @@ pub fn activate_flog_categories_by_pattern(wc_ptr: &wstr) {
 }
 
 /// The flog output fd. Defaults to stderr. A value < 0 disables flog.
+#[cfg(unix)]
 static FLOG_FD: AtomicI32 = AtomicI32::new(libc::STDERR_FILENO);
+#[cfg(windows)]
+static FLOG_FD: AtomicI32 = AtomicI32::new(2);
 
 pub fn set_flog_file_fd(fd: c_int) {
     FLOG_FD.store(fd, Ordering::Relaxed);

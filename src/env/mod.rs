@@ -7,8 +7,9 @@ pub use environment::*;
 pub use r#impl::is_read_only;
 pub use var::*;
 
+#[cfg(unix)]
 use fish_widestring::ToCString;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use fish_widestring::{WString, charptr2wcstring};
 use std::sync::{Mutex, atomic::AtomicUsize};
 
@@ -27,6 +28,7 @@ static SETENV_LOCK: Mutex<()> = Mutex::new(());
 ///
 /// As values could contain non-unicode characters, they must first be converted from &wstr to a
 /// `CString` with [`fish_widestring::wcs2zstring()`].
+#[cfg(unix)]
 pub fn setenv_lock<S1: ToCString, S2: ToCString>(name: S1, value: S2, overwrite: bool) {
     let name = name.to_cstring();
     let value = value.to_cstring();
@@ -36,8 +38,37 @@ pub fn setenv_lock<S1: ToCString, S2: ToCString>(name: S1, value: S2, overwrite:
     }
 }
 
+/// Sets an environment variable after obtaining a lock, to try and improve the safety of
+/// environment variables.
+///
+/// Windows prefers wide strings, so the fish path is translated to native and sent as UTF-16.
+#[cfg(windows)]
+pub fn setenv_lock(name: &crate::prelude::wstr, value: &crate::prelude::wstr, overwrite: bool) {
+    use std::os::windows::ffi::OsStringExt as _;
+    let name = std::ffi::OsString::from_wide(&wcstring_to_wide(name));
+    let value = std::ffi::OsString::from_wide(&wcstring_to_wide(value));
+    let _lock = SETENV_LOCK.lock();
+    if overwrite || std::env::var_os(&name).is_none() {
+        // SAFETY: the SETENV_LOCK guarantees we are the only thread mutating the environment;
+        // callers on Windows run in the main startup path (see doc_internal/windows-port.md).
+        unsafe { std::env::set_var(&name, &value) };
+    }
+}
+
+/// Windows helper: map a fish string to UTF-16 for use with the Win32 environment.
+#[cfg(windows)]
+fn wcstring_to_wide(s: &crate::prelude::wstr) -> Vec<u16> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let mut buf = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut buf));
+    }
+    out
+}
+
 /// Unsets an environment variable after obtaining a lock, to try and improve the safety of
 /// environment variables.
+#[cfg(unix)]
 pub fn unsetenv_lock<S: ToCString>(name: S) {
     let name = name.to_cstring();
     let _lock = SETENV_LOCK.lock();
@@ -46,7 +77,18 @@ pub fn unsetenv_lock<S: ToCString>(name: S) {
     }
 }
 
-#[cfg(test)]
+/// Unsets an environment variable after obtaining a lock, to try and improve the safety of
+/// environment variables.
+#[cfg(windows)]
+pub fn unsetenv_lock(name: &crate::prelude::wstr) {
+    use std::os::windows::ffi::OsStringExt as _;
+    let name = std::ffi::OsString::from_wide(&wcstring_to_wide(name));
+    let _lock = SETENV_LOCK.lock();
+    // SAFETY: see setenv_lock above.
+    unsafe { std::env::remove_var(&name) };
+}
+
+#[cfg(all(test, unix))]
 pub fn getenv_lock<S1: ToCString>(name: S1) -> Option<WString> {
     let name = name.to_cstring();
     let _lock = SETENV_LOCK.lock();

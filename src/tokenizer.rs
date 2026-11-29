@@ -8,10 +8,19 @@ use crate::parser_keywords::parser_keywords_is_subcommand;
 use crate::prelude::*;
 use crate::redirection::RedirectionMode;
 use fish_feature_flags::{FeatureFlag, feature_test};
+#[cfg(unix)]
 use libc::{STDIN_FILENO, STDOUT_FILENO};
+#[cfg(windows)]
+use fish_common::{STDIN_FILENO, STDOUT_FILENO};
+#[cfg(unix)]
 use nix::fcntl::OFlag;
+#[cfg(windows)]
+use fish_sys::OFlag;
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::RawFd;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 
 /// Token types. XXX Why this isn't ParseTokenType, I'm not really sure.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1153,7 +1162,11 @@ mod tests {
     use super::{PipeOrRedir, TokFlags, TokenType, Tokenizer, TokenizerError};
     use crate::prelude::*;
     use crate::redirection::RedirectionMode;
-    use libc::{STDERR_FILENO, STDOUT_FILENO};
+    use super::STDOUT_FILENO;
+    #[cfg(unix)]
+    use libc::STDERR_FILENO;
+    #[cfg(windows)]
+    const STDERR_FILENO: i32 = 2;
 
     #[test]
     fn test_tokenizer() {

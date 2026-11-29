@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::tty_handoff::{XTVERSION, konsole_version};
 // Generic output functions.
 use crate::{flog, prelude::*, should_flog};
@@ -10,12 +11,31 @@ use fish_color::{Color, Color24};
 use fish_common::{EscapeStringStyle, escape_string, write_loop};
 use fish_feature_flags::FeatureFlag;
 use fish_widestring::{wcs2bytes, wcs2bytes_appending};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::LazyLock;
 use std::{
     cell::{RefCell, RefMut},
     ops::{Deref, DerefMut},
-    os::{fd::RawFd, unix::ffi::OsStrExt as _},
 };
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(windows)]
+use crate::fds::RawFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt as _;
+
+#[cfg(unix)]
+type CInt = libc::c_int;
+#[cfg(windows)]
+type CInt = i32;
+
+#[cfg(unix)]
+const STDOUT_FILENO: RawFd = libc::STDOUT_FILENO;
+#[cfg(windows)]
+const STDOUT_FILENO: RawFd = 1;
 
 #[derive(Copy, Clone, Default)]
 pub struct ColorSupport {
@@ -44,6 +64,7 @@ pub(crate) enum Paintable {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum SgrTerminalCommand {
     // Text attributes
     ExitAttributeMode,
@@ -67,6 +88,7 @@ pub(crate) enum SgrTerminalCommand {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum TerminalCommand<'a> {
     // Screen clearing
     ClearScreen,
@@ -108,7 +130,7 @@ pub(crate) enum TerminalCommand<'a> {
     Osc133PromptStart,
     Osc133PromptEnd,
     Osc133CommandStart(&'a wstr),
-    Osc133CommandFinished { exit_status: libc::c_int },
+    Osc133CommandFinished { exit_status: CInt },
 
     // Other terminal features
     QueryCursorPosition,
@@ -160,12 +182,23 @@ impl<'a> std::fmt::Display for DisplayAsHex<'a> {
     }
 }
 
+/// Whether $TERM is `st-256color`, for which we skip kitty queries (TODO(term-workaround)).
+fn is_st_256color() -> bool {
+    let Some(term) = std::env::var_os("TERM") else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        term.as_os_str().as_bytes() == b"st-256color"
+    }
+    #[cfg(windows)]
+    {
+        term.as_os_str().encode_wide().eq("st-256color".encode_utf16())
+    }
+}
+
 fn query_kitty_progressive_enhancements(out: &mut Outputter) -> bool {
-    #[allow(unused_parens)]
-    if (
-        // TODO(term-workaround)
-        std::env::var_os("TERM").is_some_and(|term| term.as_os_str().as_bytes() == b"st-256color")
-    ) {
+    if is_st_256color() {
         return false;
     }
     out.write_bytes(b"\x1b[?u");
@@ -182,12 +215,16 @@ fn osc_0_or_1_terminal_title(out: &mut Outputter, is_1: bool, title: &[WString])
 }
 
 fn want_to_mark_prompt() -> bool {
-    static IN_KONSOLE: LazyLock<bool> = LazyLock::new(|| {
-        !fish_feature_flags::feature_test(FeatureFlag::OmitTermWorkarounds)
-            && konsole_version(XTVERSION.get().unwrap()).is_some()
-    });
-    if *IN_KONSOLE {
-        return false;
+    // Konsole detection needs the terminal's XTVERSION reply, which we don't query on Windows.
+    #[cfg(unix)]
+    {
+        static IN_KONSOLE: LazyLock<bool> = LazyLock::new(|| {
+            !fish_feature_flags::feature_test(FeatureFlag::OmitTermWorkarounds)
+                && konsole_version(XTVERSION.get().unwrap()).is_some()
+        });
+        if *IN_KONSOLE {
+            return false;
+        }
     }
     fish_feature_flags::feature_test(FeatureFlag::MarkPrompt)
 }
@@ -217,7 +254,7 @@ fn osc_133_command_start(out: &mut Outputter, command: &wstr) -> bool {
     }
 }
 
-fn osc_133_command_finished(out: &mut Outputter, exit_status: libc::c_int) -> bool {
+fn osc_133_command_finished(out: &mut Outputter, exit_status: CInt) -> bool {
     want_to_mark_prompt() && {
         write_to_output!(out, "\x1b]133;D;{}\x1b\\", exit_status);
         true
@@ -579,7 +616,7 @@ impl Outputter {
     /// This should only be used from the main thread.
     pub fn stdoutput() -> &'static RefCell<Outputter> {
         static STDOUTPUT: MainThread<RefCell<Outputter>> =
-            MainThread::new(RefCell::new(Outputter::new_from_fd(libc::STDOUT_FILENO)));
+            MainThread::new(RefCell::new(Outputter::new_from_fd(STDOUT_FILENO)));
         STDOUTPUT.get()
     }
 }

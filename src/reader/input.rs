@@ -8,7 +8,10 @@ use crate::{
 };
 use fish_common::escape;
 use fish_widestring::{WString, bytes2wcstring};
+#[cfg(unix)]
 use std::os::fd::RawFd;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 
 impl<'a> InputEventQueuer for Reader<'a> {
     fn get_input_data(&self) -> &InputData {

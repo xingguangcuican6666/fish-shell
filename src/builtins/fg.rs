@@ -1,20 +1,35 @@
 //! Implementation of the fg builtin.
 
+#[cfg(unix)]
 use crate::builtins::Error;
+#[cfg(unix)]
 use crate::fds::make_fd_blocking;
+#[cfg(unix)]
 use crate::parser::ParserEnvSetMode;
+#[cfg(unix)]
 use crate::reader::{reader_save_screen_state, reader_write_title};
+#[cfg(unix)]
 use crate::tokenizer::tok_command;
-use crate::{env::EnvMode, tty_handoff::TtyHandoff};
-use crate::{err_fmt, err_str};
+#[cfg(unix)]
+use crate::tty_handoff::TtyHandoff;
+#[cfg(unix)]
+use crate::{env::EnvMode, err_fmt};
+use crate::err_str;
+#[cfg(unix)]
 use fish_common::STDIN_FD;
-use fish_util::perror;
+#[cfg(unix)]
 use libc::STDIN_FILENO;
+#[cfg(unix)]
+use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::termios::{self, tcsetattr};
 
 use super::prelude::*;
+#[cfg(unix)]
+use crate::wutil::perror_nix;
 
 /// Builtin for putting a job in the foreground.
+#[cfg(unix)]
 pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
     let opts = HelpOnlyCmdOpts::parse(argv, parser, streams)?;
 
@@ -142,7 +157,7 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         if job_group.wants_terminal() && tmodes.is_some() {
             let tmodes = tmodes.as_ref().unwrap();
             if tcsetattr(STDIN_FD, termios::SetArg::TCSADRAIN, tmodes).is_err() {
-                perror("tcsetattr");
+                perror_nix("tcsetattr", Errno::last());
             }
         }
     }
@@ -159,4 +174,20 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
     } else {
         Err(STATUS_CMD_ERROR)
     }
+}
+
+/// There is no terminal foreground process group (and no tty handoff) on Windows, so the builtin
+/// is registered but reports that it is unavailable.
+#[cfg(windows)]
+pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
+    let opts = HelpOnlyCmdOpts::parse(argv, parser, streams)?;
+    let cmd = argv[0];
+    if opts.print_help {
+        builtin_print_help(parser, streams, cmd);
+        return Ok(SUCCESS);
+    }
+    err_str!("fg is not supported on Windows yet")
+        .cmd(cmd)
+        .finish(streams);
+    Err(STATUS_CMD_ERROR)
 }

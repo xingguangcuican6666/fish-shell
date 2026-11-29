@@ -1,13 +1,29 @@
 /// Support for the "current locale."
 pub use fish_printf::locale::{C_LOCALE, Locale};
-use std::{ffi::CStr, sync::Mutex};
+#[cfg(unix)]
+use std::ffi::CStr;
+use std::sync::Mutex;
 
 /// Lock guarding libc `setlocale()` or `localeconv()` calls to avoid races.
+#[allow(dead_code)]
 pub(crate) static LOCALE_LOCK: Mutex<()> = Mutex::new(());
 
 /// # Safety
 /// Call this either before starting any locale-using thread, or while holding a lock on the
 /// above mutex.
+///
+/// On Windows there is no locale the C library needs to be told about (and no `LC_MESSAGES`), so
+/// this is a no-op that reports success.
+#[cfg(windows)]
+pub unsafe fn set_libc_locales(log_ok: bool) -> bool {
+    let _ = log_ok;
+    true
+}
+
+/// # Safety
+/// Call this either before starting any locale-using thread, or while holding a lock on the
+/// above mutex.
+#[cfg(unix)]
 pub unsafe fn set_libc_locales(log_ok: bool) -> bool {
     let from_environment = c"";
     let set = |category_name, category, value| {
@@ -46,6 +62,7 @@ pub unsafe fn set_libc_locales(log_ok: bool) -> bool {
     ok
 }
 
+#[cfg(unix)]
 fn setlocale(category: libc::c_int, locale: Option<&CStr>) -> Option<&'static CStr> {
     let loc_ptr = {
         let locale = locale.map_or(std::ptr::null(), |loc| loc.as_ptr());
@@ -60,9 +77,11 @@ fn setlocale(category: libc::c_int, locale: Option<&CStr>) -> Option<&'static CS
 }
 
 /// It's CHAR_MAX.
+#[cfg(unix)]
 const CHAR_MAX: libc::c_char = libc::c_char::MAX;
 
 /// Return the first character of a C string, or None if null, empty, has a length more than 1, or negative.
+#[cfg(unix)]
 unsafe fn first_char(s: *const libc::c_char) -> Option<char> {
     unsafe {
         #[allow(unused_comparisons, clippy::absurd_extreme_comparisons)]
@@ -76,6 +95,7 @@ unsafe fn first_char(s: *const libc::c_char) -> Option<char> {
 }
 
 /// Convert a libc lconv to a Locale.
+#[cfg(unix)]
 unsafe fn lconv_to_locale(lconv: &libc::lconv) -> Locale {
     let decimal_point = unsafe { first_char(lconv.decimal_point).unwrap_or('.') };
     let thousands_sep = unsafe { first_char(lconv.thousands_sep) };
@@ -116,7 +136,7 @@ unsafe fn lconv_to_locale(lconv: &libc::lconv) -> Locale {
 }
 
 /// Read the numeric locale, or None on any failure.
-#[cfg(have_localeconv_l)]
+#[cfg(all(unix, have_localeconv_l))]
 unsafe fn read_locale() -> Option<Locale> {
     unsafe extern "C" {
         unsafe fn localeconv_l(loc: libc::locale_t) -> *const libc::lconv;
@@ -141,13 +161,20 @@ unsafe fn read_locale() -> Option<Locale> {
     result
 }
 
-#[cfg(not(have_localeconv_l))]
+#[cfg(all(unix, not(have_localeconv_l)))]
 unsafe fn read_locale() -> Option<Locale> {
     // Bleh, we have to go through localeconv, which races with setlocale.
     // TODO: There has to be a better way to do this.
     let _guard = LOCALE_LOCK.lock().unwrap();
     let lconv = unsafe { libc::localeconv() };
     (!lconv.is_null()).then(|| unsafe { lconv_to_locale(&*lconv) })
+}
+
+#[cfg(windows)]
+unsafe fn read_locale() -> Option<Locale> {
+    // TODO(windows-port): query the user's locale via GetLocaleInfoEx() and parse the decimal
+    // separator and grouping. For now use the C locale, which printf() expects anyway.
+    None
 }
 
 // Current numeric locale.

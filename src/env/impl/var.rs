@@ -96,6 +96,7 @@ pub(super) mod electric_values {
     };
     use fish_common::assert_sorted_by_name;
     use fish_widestring::{L, ToWString as _, wstr};
+    #[cfg(unix)]
     use nix::sys::stat::{Mode, umask};
 
     const fn var(name: &'static wstr, value: ElectricValue) -> ElectricVar {
@@ -184,12 +185,21 @@ pub(super) mod electric_values {
         // note umask() is an absurd API: you call it to set the value and it returns the old
         // value. Thus we have to call it twice, to reset the value. The env_lock protects
         // against races. Guess what the umask is; if we guess right we don't need to reset it.
-        let guess = Mode::S_IWGRP | Mode::S_IWOTH;
-        let res = umask(guess);
-        if res != guess {
-            umask(res);
+        #[cfg(unix)]
+        {
+            let guess = Mode::S_IWGRP | Mode::S_IWOTH;
+            let res = umask(guess);
+            if res != guess {
+                umask(res);
+            }
+            EnvVar::new_from_name(L!("umask"), sprintf!("0%0.3o", res.bits()))
         }
-        EnvVar::new_from_name(L!("umask"), sprintf!("0%0.3o", res.bits()))
+        // TODO(windows): Windows has no umask; ACLs are per-object. Report a permissive default
+        // for now instead of performing a real query (see doc_internal/windows-port.md).
+        #[cfg(not(unix))]
+        {
+            EnvVar::new_from_name(L!("umask"), "022".into())
+        }
     };
 }
 pub(super) use electric_values::ELECTRIC_VARIABLES;

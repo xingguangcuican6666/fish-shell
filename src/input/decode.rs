@@ -5,21 +5,43 @@ use super::{
         QueryResultEvent, is_event_blocked_when_querying, next_input_event, stop_query,
     },
 };
+#[cfg(unix)]
+use crate::common::shell_modes;
 use crate::{
-    common::shell_modes,
     fd_readable_set::Timeout,
     flog::{FloggableDisplay, flog},
     key::{
         self, Key, Modifiers, ViewportPosition, alt, canonicalize_control_char,
         canonicalize_keyed_control_char, char_to_symbol, function_key, shift,
     },
-    tty_handoff::{
-        SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
-        maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
-    },
+};
+#[cfg(unix)]
+use crate::tty_handoff::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
+    maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
+};
+#[cfg(windows)]
+use crate::reader::win_tty::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
+    maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
 };
 use fish_widestring::{WString, bytes2wcstring, encode_byte_to_char, fish_reserved_codepoint};
 use std::time::Duration;
+
+#[cfg(unix)]
+use libc::VINTR;
+/// Windows has no `<termios.h>`; the interrupt character is always ^C on the console.
+#[cfg(windows)]
+const VINTR_KEY: u8 = 3;
+
+#[cfg(unix)]
+fn interrupt_char() -> u8 {
+    shell_modes().control_chars[VINTR]
+}
+#[cfg(windows)]
+fn interrupt_char() -> u8 {
+    VINTR_KEY
+}
 
 pub(crate) const LONG_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -123,7 +145,7 @@ pub(crate) trait InputEventQueuerExt: InputEventQueuer {
             self.push_front(evt);
             return;
         }
-        let vintr = shell_modes().control_chars[libc::VINTR];
+        let vintr = interrupt_char();
         if vintr != 0
             && evt.get_key().is_some_and(|key_evt| {
                 match_key_event_to_key(&key_evt.key, &Key::from_single_byte(vintr)).is_some()

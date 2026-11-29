@@ -5,6 +5,7 @@ use crate::parser::{Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::wutil::fish_wcstoi;
 use fish_common::assert_sync;
+#[cfg(unix)]
 use std::mem::MaybeUninit;
 use std::num::NonZeroU16;
 use std::sync::Mutex;
@@ -31,6 +32,7 @@ fn var_to_int(var: Option<EnvVar>) -> Option<NonZeroU16> {
 }
 
 /// Return a termsize from ioctl, or None on error or if not supported.
+#[cfg(unix)]
 fn read_termsize_from_tty() -> Option<Termsize> {
     // Note: historically we've supported libc::winsize not existing.
     let winsize = {
@@ -48,6 +50,27 @@ fn read_termsize_from_tty() -> Option<Termsize> {
         Termsize::DEFAULT_WIDTH
     });
     let height = NonZeroU16::new(winsize.ws_row).unwrap_or_else(|| {
+        flog!(
+            term_support,
+            L!("Terminal has 0 rows, falling back to default height")
+        );
+        Termsize::DEFAULT_HEIGHT
+    });
+    Some(Termsize::new(width, height))
+}
+
+/// Windows has no `TIOCGWINSZ`: read the console screen buffer size instead.
+#[cfg(windows)]
+fn read_termsize_from_tty() -> Option<Termsize> {
+    let (columns, rows) = fish_sys::console_size(0)?;
+    let width = NonZeroU16::new(columns).unwrap_or_else(|| {
+        flog!(
+            term_support,
+            L!("Terminal has 0 columns, falling back to default width")
+        );
+        Termsize::DEFAULT_WIDTH
+    });
+    let height = NonZeroU16::new(rows).unwrap_or_else(|| {
         flog!(
             term_support,
             L!("Terminal has 0 rows, falling back to default height")

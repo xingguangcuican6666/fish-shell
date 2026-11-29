@@ -3,7 +3,10 @@ use crate::{err_str, should_flog};
 use fish_feature_flags::{FeatureFlag, feature_test};
 
 mod test_expressions {
+    #[cfg(unix)]
     use nix::unistd::{AccessFlags, Gid, Uid};
+    #[cfg(windows)]
+    use fish_sys::windows::AccessFlags;
 
     use super::*;
 
@@ -16,6 +19,7 @@ mod test_expressions {
     };
     use fish_fallback::fish_wcswidth;
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::os::unix::prelude::*;
     use std::sync::LazyLock;
 
@@ -928,10 +932,49 @@ mod test_expressions {
                     return false;
                 };
 
+                // Windows has no setuid/setgid/sticky bits (and no `libc` constants for them),
+                // so those predicates are always false there.
+                #[cfg(unix)]
                 const S_ISUID: u32 = libc::S_ISUID as u32;
+                #[cfg(unix)]
                 const S_ISGID: u32 = libc::S_ISGID as u32;
+                #[cfg(unix)]
                 const S_ISVTX: u32 = libc::S_ISVTX as u32;
+                #[cfg(windows)]
+                #[allow(dead_code)]
+                const S_ISUID: u32 = 0;
+                #[cfg(windows)]
+                #[allow(dead_code)]
+                const S_ISGID: u32 = 0;
+                #[cfg(windows)]
+                #[allow(dead_code)]
+                const S_ISVTX: u32 = 0;
 
+                #[cfg(unix)]
+                let (is_uid, is_gid) = (md.gid() == Gid::effective().as_raw(), md.uid() == Uid::effective().as_raw());
+                // Windows ACLs have no POSIX owner/group to compare against.
+                #[cfg(windows)]
+                #[allow(unused_variables)]
+                let (is_gid, is_uid) = (false, false);
+
+                // Windows has no block/character devices, FIFOs or sockets; the mode bits below
+                // do not exist either. Those tests simply fail there.
+                #[cfg(windows)]
+                #[allow(unused_variables)]
+                let stat_result = |tok: StatPredicate| -> bool {
+                    match tok {
+                        StatPredicate::d => md.file_type().is_dir(),
+                        StatPredicate::e => true,
+                        StatPredicate::f => md.file_type().is_file(),
+                        StatPredicate::s => md.len() > 0,
+                        _ => false,
+                    }
+                };
+                #[cfg(windows)]
+                {
+                    return stat_result(stat_token);
+                }
+                #[cfg(unix)]
                 match stat_token {
                     // "-b", for block special files
                     StatPredicate::b => md.file_type().is_block_device(),
@@ -944,13 +987,13 @@ mod test_expressions {
                     // "-f", for regular files
                     StatPredicate::f => md.file_type().is_file(),
                     // "-G", for check effective group ID
-                    StatPredicate::G => md.gid() == Gid::effective().as_raw(),
+                    StatPredicate::G => is_gid,
                     // "-g", for set-group-id
                     StatPredicate::g => md.permissions().mode() & S_ISGID != 0,
                     // "-k", for sticky bit
                     StatPredicate::k => md.permissions().mode() & S_ISVTX != 0,
                     // "-O", for check effective user id
-                    StatPredicate::O => md.uid() == Uid::effective().as_raw(),
+                    StatPredicate::O => is_uid,
                     // "-p", for FIFO
                     StatPredicate::p => md.file_type().is_fifo(),
                     // "-S", socket

@@ -9,7 +9,10 @@ use crate::{
 };
 use fish_fallback::fish_wcwidth;
 use fish_widestring::subslice_position;
+#[cfg(unix)]
 use nix::sys::termios::Termios;
+#[cfg(windows)]
+pub type Termios = ();
 use std::{
     env,
     sync::{MutexGuard, OnceLock, atomic::Ordering},

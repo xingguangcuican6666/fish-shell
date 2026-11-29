@@ -21,6 +21,16 @@ pub struct WaitHandle {
 }
 
 impl WaitHandle {
+    #[cfg(windows)]
+    pub fn dummy(pid: Pid) -> WaitHandleRef {
+        Rc::new(WaitHandle {
+            pid,
+            internal_job_id: InternalJobId::default(),
+            base_name: WString::new(),
+            status: Cell::new(None),
+        })
+    }
+
     /// Return true if this wait handle is completed.
     pub fn is_completed(&self) -> bool {
         self.status.get().is_some()
@@ -68,7 +78,11 @@ impl Default for WaitHandleStore {
 
 impl WaitHandleStore {
     pub fn new_with_capacity(capacity: usize) -> Self {
-        let capacity = std::num::NonZeroUsize::new(capacity).unwrap();
+        // Windows has no Unix job control, so there is nothing to remember; `Default` passes
+        // capacity 0 there and the store reaches its steady state immediately.
+        let capacity = std::num::NonZeroUsize::new(capacity)
+            .or_else(|| std::num::NonZeroUsize::new(1))
+            .unwrap();
         WaitHandleStore {
             cache: lru::LruCache::new(capacity),
         }

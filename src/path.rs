@@ -8,11 +8,17 @@ use crate::flog::{flog, flogf};
 use crate::prelude::*;
 use crate::wutil::{normalize_path, path_normalize_for_cd, waccess, wdirname, wstat};
 use cfg_if::cfg_if;
-use fish_widestring::{HOME_DIRECTORY, wcs2osstring, wcs2zstring};
+#[cfg(unix)]
+use fish_widestring::wcs2zstring;
+use fish_widestring::{HOME_DIRECTORY, wcs2osstring};
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::unistd::{AccessFlags, access};
-use std::ffi::OsStr;
+#[cfg(windows)]
+use fish_sys::windows::{AccessFlags, Error as Errno};
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::prelude::*;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -244,16 +250,58 @@ pub fn path_get_paths(cmd: &wstr, vars: &dyn Environment) -> Vec<WString> {
     paths
 }
 
+/// Windows: if `path` names an existing file, return it unchanged. Otherwise try appending each
+/// extension in `%PATHEXT%` (e.g. `.exe`, `.cmd`, `.bat`), returning the first that exists.
+#[cfg(windows)]
+fn windows_apply_pathext(path: &wstr) -> Option<WString> {
+    let exists = |p: &wstr| -> bool {
+        std::fs::metadata(fish_widestring::wcs2osstring(&fish_sys::path::to_native(p)))
+            .map(|md| md.is_file())
+            .unwrap_or(false)
+    };
+    // Try the name as written first (it may already carry an extension, or be a `.cmd`/`.bat`).
+    if exists(path) {
+        return Some(path.to_owned());
+    }
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    for ext in pathext.split(';') {
+        if ext.is_empty() {
+            continue;
+        }
+        let mut candidate = path.to_owned();
+        candidate.push_utfstr(&fish_widestring::str2wcstring(ext));
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn path_get_path_core<S: AsRef<wstr>>(cmd: &wstr, pathsv: &[S]) -> GetPathResult {
     let noent_res = GetPathResult::new(Some(Errno::ENOENT), WString::new());
     // Test if the given path can be executed.
     // Return 0 on success, an errno value on failure.
     let test_path = |path: &wstr| -> Result<(), Errno> {
-        let narrow = wcs2zstring(path);
-        access(narrow.as_c_str(), AccessFlags::X_OK)?;
-        let narrow: Vec<u8> = narrow.into();
-        let Ok(md) = std::fs::metadata(OsStr::from_bytes(&narrow)) else {
+        // On Windows, `access()`-style checks and PATHEXT handling live in the executable
+        // lookup; here we only verify that the candidate exists and is a file.
+        #[cfg(unix)]
+        {
+            let narrow = wcs2zstring(path);
+            access(narrow.as_c_str(), AccessFlags::X_OK)?;
+        }
+        #[cfg(windows)]
+        waccess(path, AccessFlags::X_OK)?;
+        #[cfg(unix)]
+        let name = ::std::ffi::OsString::from_vec(wcs2zstring(path).into());
+        #[cfg(windows)]
+        let name: std::ffi::OsString = fish_widestring::wcs2osstring(&fish_sys::path::to_native(path));
+        #[cfg(unix)]
+        let Ok(md) = std::fs::metadata(&name) else {
             return Err(Errno::last());
+        };
+        #[cfg(windows)]
+        let Ok(md) = std::fs::metadata(&name) else {
+            return Err(Errno::ENOENT);
         };
         if md.is_file() {
             Ok(())
@@ -274,6 +322,10 @@ fn path_get_path_core<S: AsRef<wstr>>(cmd: &wstr, pathsv: &[S]) -> GetPathResult
     // If the command has a slash, it must be an absolute or relative path and thus we don't bother
     // looking for a matching command.
     if cmd.contains('/') {
+        #[cfg(windows)]
+        if let Some(found) = windows_apply_pathext(cmd) {
+            return GetPathResult::new(test_path(&found).err(), found);
+        }
         return GetPathResult::new(test_path(cmd).err(), cmd.to_owned());
     }
 
@@ -285,6 +337,14 @@ fn path_get_path_core<S: AsRef<wstr>>(cmd: &wstr, pathsv: &[S]) -> GetPathResult
         }
         let mut proposed_path = next_path.to_owned();
         append_path_component(&mut proposed_path, cmd);
+        // Windows: a name without an extension is matched against PATHEXT
+        // (`C:\Windows\system32\where` -> `where.exe`). See doc_internal/windows-port.md §4.
+        #[cfg(windows)]
+        {
+            if let Some(found) = windows_apply_pathext(&proposed_path) {
+                proposed_path = found;
+            }
+        }
         match test_path(&proposed_path) {
             Ok(()) => {
                 // We found one.
@@ -496,8 +556,19 @@ pub fn paths_are_same_file(path1: &wstr, path2: &wstr) -> bool {
         return true;
     }
 
+    #[cfg(unix)]
     match (wstat(path1), wstat(path2)) {
         (Ok(s1), Ok(s2)) => s1.ino() == s2.ino() && s1.dev() == s2.dev(),
+        _ => false,
+    }
+    // Windows has no (dev, ino); compare the full file identity.
+    #[cfg(windows)]
+    match (wstat(path1), wstat(path2)) {
+        (Ok(s1), Ok(s2)) => {
+            let id1 = crate::wutil::FileId::from_md(&s1);
+            let id2 = crate::wutil::FileId::from_md(&s2);
+            id1.dev_inode == id2.dev_inode
+        }
         _ => false,
     }
 }
@@ -645,15 +716,32 @@ fn create_dir<P: AsRef<std::path::Path>>(
     mode: u32,
     recursive: bool,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(recursive)
-        .mode(mode)
-        .create(path.as_ref())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(recursive)
+            .mode(mode)
+            .create(path.as_ref())
+    }
+    #[cfg(windows)]
+    {
+        let _ = mode; // Windows has no permission bits for directories.
+        std::fs::DirBuilder::new()
+            .recursive(recursive)
+            .create(path.as_ref())
+    }
 }
 
 /// Return whether the given path is on a remote filesystem.
 pub fn path_remoteness(path: &wstr) -> DirRemoteness {
+    cfg_if! {
+        if #[cfg(windows)] {
+            // TODO(windows-port): the remoteness of a directory matters for lock granularity;
+            // report Unknown (treat as possibly remote) until volume flags are queried.
+            let _ = path;
+            DirRemoteness::Unknown
+        } else if #[cfg(unix)] {
     cfg_if! {
         // illumos doesn't have statfs and MNT_LOCAL doesn't work for statvfs
         // we _could_ use statvfs to match against known filesystems but that is fragile
@@ -726,6 +814,8 @@ pub fn path_remoteness(path: &wstr) -> DirRemoteness {
                     }
                 }
             }
+        }
+    }
         }
     }
 }

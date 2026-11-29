@@ -1,6 +1,8 @@
 //! Support for thread pools and thread management.
 use crate::flog::{FloggableDebug, flog};
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -33,13 +35,17 @@ pub fn init() {
         .map_err(|_| ())
         .expect("threads::init() must only be called once (at startup)!");
 
-    extern "C" fn child_post_fork() {
-        IS_FORKED_PROC.store(true, Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        extern "C" fn child_post_fork() {
+            IS_FORKED_PROC.store(true, Ordering::Relaxed);
+        }
+        unsafe {
+            let result = libc::pthread_atfork(None, None, Some(child_post_fork));
+            assert_eq!(result, 0, "pthread_atfork() failure: {}", Errno::last());
+        }
     }
-    unsafe {
-        let result = libc::pthread_atfork(None, None, Some(child_post_fork));
-        assert_eq!(result, 0, "pthread_atfork() failure: {}", Errno::last());
-    }
+    // Windows has no fork() and therefore no atfork handlers.
 }
 
 #[inline(always)]
@@ -134,6 +140,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
     // then restore it. But we must not block SIGBUS, SIGFPE, SIGILL, or SIGSEGV; that's undefined
     // (#7837). Conservatively don't try to mask SIGKILL or SIGSTOP either; that's ignored on Linux
     // but maybe has an effect elsewhere.
+    #[cfg(unix)]
     let saved_set = {
         let new_set = {
             let mut set = SigSet::all();
@@ -150,6 +157,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
             .thread_swap_mask(SigmaskHow::SIG_BLOCK)
             .expect("Failed to override thread signal mask!")
     };
+    // Windows has no per-thread signal mask.
 
     // Spawn a thread. If this fails, it means there's already a bunch of threads; it is very
     // unlikely that they are all on the verge of exiting, so one is likely to be ready to handle
@@ -171,6 +179,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
     };
 
     // Restore our sigmask
+    #[cfg(unix)]
     saved_set
         .thread_set_mask()
         .expect("Failed to restore thread signal mask!");
@@ -377,6 +386,7 @@ impl ThreadPool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 
     use super::{spawn, thread_id};
@@ -395,6 +405,7 @@ mod tests {
         assert_ne!(start_thread_id, spawned_thread_id.unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     /// Verify that spawning a thread normally via [`std::thread::spawn()`] causes the calling thread's
     /// sigmask to be inherited by the newly spawned thread.

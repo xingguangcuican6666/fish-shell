@@ -16,17 +16,24 @@ use crate::{
         set_shell_modes_temporarily,
     },
     tokenizer::{Tok, TokFlags, Tokenizer},
-    wutil::{self, perror_nix},
+    wutil,
 };
+#[cfg(unix)]
+use crate::wutil::perror_nix;
+
 use fish_common::{UnescapeStringStyle, escape, read_blocked, unescape_string};
 use fish_wcstringutil::{split_about, split_string_tok};
 use fish_widestring::bytes2wcstring;
+#[cfg(unix)]
 use nix::unistd::{Whence, lseek};
-use std::{
-    num::NonZeroUsize,
-    os::fd::{BorrowedFd, RawFd},
-    sync::atomic::Ordering,
-};
+use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TokenOutputMode {
@@ -337,18 +344,32 @@ fn read_in_chunks(fd: RawFd, buff: &mut WString, split_null: bool, do_seek: bool
         if bytes_consumed < bytes_read {
             // We found a splitter. The +1 because we need to treat the splitter as consumed, but
             // not append it to the string.
-            if do_seek {
-                if let Err(err) = lseek(
-                    unsafe { BorrowedFd::borrow_raw(fd) },
-                    libc::off_t::try_from(
-                        isize::try_from(bytes_consumed).unwrap() - (bytes_read as isize) + 1,
-                    )
-                    .unwrap(),
-                    Whence::SeekCur,
-                ) {
-                    perror_nix("lseek", err);
-                    return Err(STATUS_CMD_ERROR);
+            let seek_back = |fd| -> Result<(), ()> {
+                // On Windows seeking is not supported; treat any failure as "cannot seek back".
+                #[cfg(unix)]
+                {
+                    let res = lseek(
+                        unsafe { BorrowedFd::borrow_raw(fd) },
+                        libc::off_t::try_from(
+                            isize::try_from(bytes_consumed).unwrap() - (bytes_read as isize) + 1,
+                        )
+                        .unwrap(),
+                        Whence::SeekCur,
+                    );
+                    if let Err(err) = res {
+                        perror_nix("lseek", err);
+                        return Err(());
+                    }
+                    Ok(())
                 }
+                #[cfg(windows)]
+                {
+                    let _ = fd;
+                    Err(())
+                }
+            };
+            if do_seek && seek_back(fd).is_err() {
+                return Err(STATUS_CMD_ERROR);
             }
             finished = true;
         } else if narrow_buff.len() > READ_BYTE_LIMIT.load(Ordering::Relaxed) {
@@ -363,6 +384,18 @@ fn read_in_chunks(fd: RawFd, buff: &mut WString, split_null: bool, do_seek: bool
     }
 
     exit_res
+}
+
+/// Return whether `fd` is seekable, so that bytes we read can be put back.
+#[cfg(unix)]
+fn stdin_is_seekable(fd: RawFd) -> bool {
+    lseek(unsafe { BorrowedFd::borrow_raw(fd) }, 0, Whence::SeekCur).is_ok()
+}
+
+/// Windows pseudo-fds do not support seeking yet; treat stdin as non-seekable.
+#[cfg(windows)]
+fn stdin_is_seekable(_fd: RawFd) -> bool {
+    false
 }
 
 /// Read from the fd on char at a time until we've read the requested number of characters or a
@@ -603,11 +636,7 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             !opts.one_line &&
             (
                 streams.stdin_is_directly_redirected ||
-                    lseek(
-                        unsafe { BorrowedFd::borrow_raw(streams.stdin_fd()) },
-                        0,
-                        Whence::SeekCur
-                    ).is_ok()
+                    stdin_is_seekable(streams.stdin_fd())
             )
         {
             // We read in chunks when we either can seek (so we put the bytes back),

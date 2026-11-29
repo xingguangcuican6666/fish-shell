@@ -1,9 +1,8 @@
 //! Generic utilities library.
 
 use fish_widestring::prelude::*;
-use nix::errno::Errno;
 use rand::{SeedableRng as _, rngs::SmallRng};
-use std::{cmp::Ordering, ffi::CStr, io::Write as _, time};
+use std::{cmp::Ordering, io::Write as _, time};
 
 /// Compares two wide character strings with an (arguably) intuitive ordering. This function tries
 /// to order strings in a way which is intuitive to humans with regards to sorting strings
@@ -243,20 +242,14 @@ fn wcsfilecmp_leading_digits(a: &wstr, b: &wstr) -> (Ordering, usize, usize) {
     (ret, ai, bi)
 }
 
-/// Prints the provided string, followed by a colon, space, and the string representation of the
-/// current errno via [`libc::strerror`].
-pub fn perror(s: &str) {
-    let e = Errno::last_raw();
+/// Prints the provided string, followed by a colon, space, and a string representation of the
+/// given error. On Unix callers pass `Errno`, which prints as its name.
+pub fn perror(s: &str, e: impl std::fmt::Debug) {
     let mut stderr = std::io::stderr().lock();
     if !s.is_empty() {
         _ = write!(stderr, "{s}: ");
     }
-    let slice = unsafe {
-        let msg = libc::strerror(e);
-        CStr::from_ptr(msg).to_bytes()
-    };
-    _ = stderr.write_all(slice);
-    _ = stderr.write_all(b"\n");
+    _ = writeln!(stderr, "{e:?}");
 }
 
 #[cfg(test)]

@@ -2,8 +2,11 @@ use super::{
     binding::ReadlineCmd,
     decode::{DisplayBytes, LONG_READ_TIMEOUT, on_byte_read},
 };
+#[cfg(unix)]
+use crate::common::{WSL, is_windows_subsystem_for_linux};
+#[cfg(unix)]
+use crate::common::shell_modes;
 use crate::{
-    common::{WSL, is_windows_subsystem_for_linux, shell_modes},
     env::{EnvStack, Environment as _},
     fd_readable_set::{FdReadableSet, Timeout},
     flog::{FloggableDebug, flog},
@@ -15,11 +18,36 @@ use crate::{
 };
 use fish_common::read_blocked;
 use fish_feature_flags::{FeatureFlag, feature_test};
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::{select::FdSet, signal::SigSet, time::TimeSpec};
+#[cfg(windows)]
+use crate::fd_readable_set::is_fd_readable;
+
+#[cfg(unix)]
+use std::os::fd::{BorrowedFd, RawFd};
+#[cfg(windows)]
+use crate::fds::{BorrowedFd, RawFd};
+
+/// Windows has no `<termios.h>`; the interrupt character is always ^C on the console.
+#[cfg(windows)]
+const VINTR_KEY: u8 = 3;
+
+#[cfg(unix)]
+fn interrupt_char() -> u8 {
+    shell_modes().control_chars[VINTR]
+}
+#[cfg(windows)]
+fn interrupt_char() -> u8 {
+    VINTR_KEY
+}
+
+#[cfg(unix)]
+use libc::VINTR;
+
 use std::{
     collections::VecDeque,
-    os::fd::{BorrowedFd, RawFd},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -674,7 +702,7 @@ pub trait InputEventQueuer {
     fn select_interrupted(&mut self) {}
 
     fn enqueue_interrupt_key(&mut self) {
-        let vintr = shell_modes().control_chars[libc::VINTR];
+        let vintr = interrupt_char();
         if vintr != 0 {
             let interrupt_evt = CharEvent::from_key(KeyEvent::from_single_byte(vintr));
             if stop_query(self.blocking_query_mut()) {
@@ -770,6 +798,7 @@ pub(super) enum InputEventTrigger {
     Eof,
 
     // select() was interrupted by a signal.
+    #[cfg_attr(windows, allow(dead_code))]
     Interrupted,
 
     // Our uvar notifier reported a change (either through poll() or its fd).
@@ -795,6 +824,50 @@ pub(super) fn readb(in_fd: RawFd) -> Option<u8> {
     Some(c)
 }
 
+#[cfg(windows)]
+pub(super) fn next_input_event(
+    in_fd: RawFd,
+    ioport_fd: RawFd,
+    timeout: Timeout,
+) -> InputEventTrigger {
+    // Windows has no EINTR; check_readable() returns 0 for "nothing ready" only, and a
+    // console/pipe wait that fails means the input handle is gone.
+    let mut fdset = FdReadableSet::new();
+    loop {
+        fdset.clear();
+        fdset.add(in_fd);
+        // Add the completion ioport (possibly -1 - a no-op).
+        fdset.add(ioport_fd);
+
+        // Get the uvar notifier fd (possibly none).
+        let notifier = default_notifier();
+        let notifier_fd = notifier.notification_fd();
+        if let Some(notifier_fd) = notifier_fd {
+            fdset.add(notifier_fd);
+        }
+
+        let select_res = fdset.check_readable(timeout);
+        if select_res == 0 {
+            assert!(!matches!(timeout, Timeout::Forever));
+            return InputEventTrigger::TimeoutElapsed;
+        }
+
+        // The priority order is: uvars, stdin, ioport.
+        if let Some(notifier_fd) = notifier_fd {
+            if fdset.test(notifier_fd) && notifier.notification_fd_became_readable(notifier_fd) {
+                return InputEventTrigger::UvarNotified;
+            }
+        }
+        if fdset.test(in_fd) {
+            return readb(in_fd).map_or(InputEventTrigger::Eof, InputEventTrigger::Byte);
+        }
+        if fdset.test(ioport_fd) {
+            return InputEventTrigger::IOPortNotified;
+        }
+    }
+}
+
+#[cfg(unix)]
 pub(super) fn next_input_event(
     in_fd: RawFd,
     ioport_fd: RawFd,
@@ -854,6 +927,13 @@ pub(super) fn next_input_event(
     }
 }
 
+#[cfg(windows)]
+pub fn check_fd_readable(in_fd: BorrowedFd, timeout: Duration) -> bool {
+    // Windows has no pselect(); wait on the handle behind the fd.
+    is_fd_readable(in_fd.as_raw_fd(), crate::fd_readable_set::Timeout::Duration(timeout))
+}
+
+#[cfg(unix)]
 pub fn check_fd_readable(in_fd: BorrowedFd, timeout: Duration) -> bool {
     // We are not prepared to handle a signal immediately; we only want to know if we get input on
     // our fd before the timeout. Use pselect to block all signals; we will handle signals

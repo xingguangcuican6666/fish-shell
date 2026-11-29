@@ -3,19 +3,23 @@
 // Some of the code in this file is based on code from the Glibc manual, though the changes
 // performed have been massive.
 
-use crate::builtins::{
-    ErrorCode, STATUS_CMD_ERROR, STATUS_CMD_UNKNOWN, STATUS_NOT_EXECUTABLE, STATUS_READ_TOO_MUCH,
-    builtin_run,
-};
-use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _, READ_BYTE_LIMIT, Statuses};
+use crate::builtins::{ErrorCode, STATUS_CMD_ERROR, STATUS_READ_TOO_MUCH, builtin_run};
+#[cfg(unix)]
+use crate::builtins::{STATUS_CMD_UNKNOWN, STATUS_NOT_EXECUTABLE};
+use crate::env::{EnvMode, Environment as _, READ_BYTE_LIMIT, Statuses};
+#[cfg(unix)]
+use crate::env::{EnvSetMode, EnvStack};
 #[cfg(have_posix_spawn)]
 use crate::env_dispatch::use_posix_spawn;
+#[cfg(unix)]
+use crate::fds::open_cloexec;
 use crate::fds::{
-    BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes, make_fd_blocking, open_cloexec,
+    BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes, make_fd_blocking,
 };
 use crate::flog::{flog, flogf};
 #[cfg(have_posix_spawn)]
 use crate::fork_exec::spawn::PosixSpawner;
+#[cfg(unix)]
 use crate::fork_exec::{
     PATH_BSHELL, blocked_signals_for_job,
     postfork::{
@@ -28,45 +32,75 @@ use crate::io::{
     BufferedOutputStream, FdOutputStream, IoBufferfill, IoChain, IoClose, IoMode, IoPipe,
     IoStreams, OutputStream, SeparatedBuffer, StringOutputStream,
 };
+#[cfg(unix)]
 use crate::nix::isatty;
 use crate::null_terminated_array::OwningNullTerminatedArray;
 use crate::parser::{Block, BlockId, BlockType, EvalRes, Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::proc::{
-    InternalProc, Job, JobGroupRef, Pid, ProcStatus, Process, ProcessType, hup_jobs,
-    is_interactive_session, jobs_requiring_warning_on_exit, no_exec, print_exit_warning_for_jobs,
+    InternalProc, Job, JobGroupRef, ProcStatus, Process, ProcessType, hup_jobs,
+    jobs_requiring_warning_on_exit, no_exec, print_exit_warning_for_jobs,
 };
-use crate::reader::{reader_run_count, restore_term_mode};
+#[cfg(unix)]
+use crate::proc::{Pid, is_interactive_session};
+use crate::reader::reader_run_count;
+#[cfg(unix)]
+use crate::reader::restore_term_mode;
 use crate::redirection::{Dup2List, dup2_list_resolve_chain};
+#[cfg(unix)]
 use crate::signal::RawSignal;
-use crate::threads::{ThreadPool, is_forked_child};
+use crate::threads::ThreadPool;
+#[cfg(unix)]
+use crate::threads::is_forked_child;
 use crate::trace::trace_if_enabled_with_args;
+#[cfg(unix)]
 use crate::tty_handoff::TtyHandoff;
+#[cfg(unix)]
 use crate::wutil::{fish_wcstol, perror_nix};
-use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul, write_loop};
+use fish_common::{ScopeGuard, truncate_at_nul, write_loop};
+#[cfg(unix)]
+use fish_common::exit_without_destructors;
+#[cfg(windows)]
+use fish_sys::isatty;
 use fish_widestring::{ToWString as _, bytes2wcstring, wcs2bytes, wcs2zstring};
+#[cfg(unix)]
 use libc::{
     EXIT_FAILURE, EXIT_SUCCESS, SIGINT, SIGQUIT, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
 };
+// On Windows these are the CRT's (and the pseudo-fd table's) standard descriptor numbers.
+#[cfg(windows)]
+pub use fish_common::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
+#[cfg(windows)]
+const EXIT_FAILURE: i32 = 1;
+#[cfg(windows)]
+const EXIT_SUCCESS: i32 = 0;
+#[cfg(windows)]
+use fish_sys::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+#[cfg(unix)]
 use nix::{
     errno::Errno,
     fcntl::OFlag,
     sys::stat,
     unistd::{getpgrp, getpid},
 };
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::sync::LazyLock;
-use std::{
-    ffi::CStr,
-    io::{Read as _, Write as _},
-    mem::MaybeUninit,
-    num::NonZeroU32,
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
-    slice,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::ffi::CStr;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
+use std::mem::MaybeUninit;
+#[cfg(unix)]
+use std::num::NonZeroU32;
+#[cfg(unix)]
+use std::slice;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 
 /// The singleton shared exec thread pool.
 /// This is used to write the output of internal processes (e.g. builtins)
@@ -77,6 +111,19 @@ fn exec_thread_pool() -> &'static Arc<ThreadPool> {
     static EXEC_THREAD_POOL: LazyLock<Arc<ThreadPool>> =
         LazyLock::new(|| ThreadPool::new(1, usize::MAX));
     &EXEC_THREAD_POOL
+}
+
+/// On Windows there is no foreground process group and no termios state to hand off. This stub
+/// keeps the shape of the Unix code.
+#[cfg(windows)]
+struct TtyHandoff;
+#[cfg(windows)]
+impl TtyHandoff {
+    fn new(_on_transfer: impl Fn()) -> Self {
+        Self
+    }
+    fn to_job_group(&mut self, _group: &JobGroupRef) {}
+    fn save_tty_modes(&mut self) {}
 }
 
 /// Execute the processes specified by `j` in the parser \p.
@@ -108,8 +155,18 @@ pub fn exec_job(parser: &mut Parser, job: &Job, block_io: IoChain) -> bool {
             );
         }
 
-        internal_exec(parser.vars(), parser.is_repainting(), job, block_io);
-        // internal_exec only returns if it failed to set up redirections.
+        #[cfg(unix)]
+        {
+            internal_exec(parser.vars(), parser.is_repainting(), job, block_io);
+            // internal_exec only returns if it failed to set up redirections.
+        }
+        #[cfg(windows)]
+        {
+            // Windows cannot replace the process image. Emulating `exec` by spawning a child and
+            // exiting fish is planned (doc_internal/windows-port.md §4); until then, refuse.
+            _ = block_io;
+            flog!(warning, "exec is not yet supported on Windows");
+        }
         // In case of an successful exec, this code is not reached.
         let status = if job.flags().negate { 0 } else { 1 };
         parser.set_last_statuses(Statuses::just(status));
@@ -126,6 +183,7 @@ pub fn exec_job(parser: &mut Parser, job: &Job, block_io: IoChain) -> bool {
     let deferred_process = get_deferred_process(job);
 
     // We may want to transfer tty ownership to the pgroup leader.
+    // Windows has no foreground process group; see doc_internal/windows-port.md §4.
     let mut handoff = TtyHandoff::new(|| {});
 
     // This loop loops over every process_t in the job, starting it as appropriate. This turns out
@@ -310,6 +368,7 @@ pub fn exec_subshell_for_expand(
 }
 
 /// Number of calls to fork() or posix_spawn().
+#[cfg(unix)]
 static FORK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A launch_result_t indicates when a process failed to launch, and therefore the rest of the
@@ -318,6 +377,7 @@ static FORK_COUNT: AtomicUsize = AtomicUsize::new(0);
 type LaunchResult = Result<(), ()>;
 
 /// Given an error `err` returned from either posix_spawn or exec, Return a process exit code.
+#[cfg(unix)]
 fn exit_code_from_exec_error(err: Errno) -> libc::c_int {
     match err {
         Errno::ENOENT | Errno::ENOTDIR => {
@@ -344,6 +404,7 @@ fn exit_code_from_exec_error(err: Errno) -> libc::c_int {
 /// This is a 'looks like text' check.
 /// Return true if either there is no NUL byte, or there is a line containing a lowercase letter
 /// before the first NUL byte.
+#[cfg(unix)]
 fn is_thompson_shell_payload(p: &[u8]) -> bool {
     if !p.contains(&b'\0') {
         return true;
@@ -371,6 +432,7 @@ fn is_thompson_shell_payload(p: &[u8]) -> bool {
 /// flexible enough to permit scripts with concatenated binary content,
 /// such as Actually Portable Executable.
 /// N.B.: this is called after fork, it must not allocate heap memory.
+#[cfg(unix)]
 pub fn is_thompson_shell_script(path: &CStr) -> bool {
     // Paths ending in ".fish" are never considered Thompson shell scripts.
     if path.to_bytes().ends_with(".fish".as_bytes()) {
@@ -390,6 +452,7 @@ pub fn is_thompson_shell_script(path: &CStr) -> bool {
 /// This function is executed by the child process created by a call to fork(). It should be called
 /// after \c child_setup_process. It calls execve to replace the fish process image with the command
 /// specified in \c p. It never returns. Called in a forked child! Do not allocate memory, etc.
+#[cfg(unix)]
 fn signal_safe_launch_process(
     _p: &Process,
     actual_cmd: &CStr,
@@ -433,6 +496,7 @@ fn signal_safe_launch_process(
 
 /// This function is similar to launch_process, except it is not called after a fork (i.e. it only
 /// calls exec) and therefore it can allocate memory.
+#[cfg(unix)]
 fn launch_process_nofork(vars: &EnvStack, p: &Process) -> ! {
     assert!(!is_forked_child());
 
@@ -456,6 +520,7 @@ fn launch_process_nofork(vars: &EnvStack, p: &Process) -> ! {
 // foreground process group, we don't use posix_spawn if we're going to foreground the process. (If
 // we use fork(), we can call tcsetpgrp after the fork, before the exec, and avoid the race).
 #[cfg(have_posix_spawn)]
+#[cfg(unix)]
 fn can_use_posix_spawn_for_job(job: &Job, dup2s: &Dup2List) -> bool {
     // Is it globally disabled?
     if !use_posix_spawn() {
@@ -479,6 +544,7 @@ fn can_use_posix_spawn_for_job(job: &Job, dup2s: &Dup2List) -> bool {
     !wants_terminal
 }
 
+#[cfg(unix)]
 fn internal_exec(vars: &EnvStack, is_repainting: bool, j: &Job, block_io: IoChain) {
     // Do a regular launch -  but without forking first...
     let mut all_ios = block_io;
@@ -620,8 +686,13 @@ fn run_internal_process(p: &Process, outdata: Vec<u8>, errdata: Vec<u8>, ios: &I
         let mut status = f.success_status;
         if !f.skip_out() {
             if let Err(err) = write_loop(&f.src_outfd, &f.outdata) {
+                #[cfg(unix)]
                 if err != Errno::EPIPE {
                     perror_nix("write", err);
+                }
+                #[cfg(windows)]
+                if err != fish_sys::Error::EPIPE {
+                    fish_util::perror("write", err);
                 }
                 if status.is_success() {
                     status = ProcStatus::from_exit_code(1);
@@ -630,8 +701,13 @@ fn run_internal_process(p: &Process, outdata: Vec<u8>, errdata: Vec<u8>, ios: &I
         }
         if !f.skip_err() {
             if let Err(err) = write_loop(&f.src_errfd, &f.errdata) {
+                #[cfg(unix)]
                 if err != Errno::EPIPE {
                     perror_nix("write", err);
+                }
+                #[cfg(windows)]
+                if err != fish_sys::Error::EPIPE {
+                    fish_util::perror("write", err);
                 }
                 if status.is_success() {
                     status = ProcStatus::from_exit_code(1);
@@ -682,13 +758,17 @@ fn run_internal_process_or_short_circuit(
 /// Different ways to assign a pgroup for a process.
 #[derive(Copy, Clone)]
 pub enum PgroupPolicy {
-    Inherit,           // Inherit fish's pgroup.
+    Inherit, // Inherit fish's pgroup.
+    #[cfg(unix)]
     Join(libc::pid_t), // Join a specific pgroup.
-    Lead,              // The new process is the leader of a new pgroup.
+    #[cfg(windows)]
+    Join(i32), // Join a specific pgroup.
+    Lead,    // The new process is the leader of a new pgroup.
 }
 
 /// Call fork() as part of executing a process in a job. Set up process groups.
 /// Execute `child_action` in the context of the child.
+#[cfg(unix)]
 fn fork_child_for_process(
     job: &Job,
     p: &Process,
@@ -934,9 +1014,24 @@ fn exec_external_command(
         return Ok(());
     }
 
-    fork_child_for_process(j, p, &dup2s, pgroup_policy, |p| {
-        signal_safe_launch_process(p, &actual_cmd, &argv, &envv)
-    })
+    #[cfg(unix)]
+    {
+        fork_child_for_process(j, p, &dup2s, pgroup_policy, |p| {
+            signal_safe_launch_process(p, &actual_cmd, &argv, &envv)
+        })
+    }
+    #[cfg(windows)]
+    {
+        // Windows launches external commands with CreateProcessW; implemented in a later stage.
+        // See doc_internal/windows-port.md §4.
+        let _ = (&dup2s, pgroup_policy, &actual_cmd, &argv, &envv);
+        flog!(
+            warning,
+            "launching external commands is not yet supported on Windows"
+        );
+        p.status.set(ProcStatus::from_exit_code(EXIT_FAILURE));
+        Err(())
+    }
 }
 
 // Given that we are about to execute a function, push a function block and set up the
@@ -1083,9 +1178,12 @@ fn exec_block_or_func_process(
     // Match the behavior of handle_child_status to cancel a job group.
     if status.signal_exited() {
         let sig = status.signal_code();
+        #[cfg(unix)]
         if is_interactive_session() && [SIGINT, SIGQUIT].contains(&sig) {
             j.group().cancel_with_signal(RawSignal::new(sig));
         }
+        #[cfg(windows)]
+        let _ = sig;
     }
 
     // If we have a block output buffer, populate it now.

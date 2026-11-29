@@ -17,6 +17,8 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 */
 
+#[cfg(unix)]
+use fish::fds::heightenize_fd;
 use fish::{
     ast,
     builtins::{
@@ -27,13 +29,11 @@ use fish::{
     env::{EnvMode, EnvStack, Environment as _, Statuses, config_paths::ConfigPaths, env_init},
     eprintf, err_fmt,
     event::{self, Event},
-    fds::heightenize_fd,
     flog::{self, activate_flog_categories_by_pattern, flog, flogf, set_flog_file_fd},
-    fprintf, function,
+    function,
     history::{self, start_private_mode},
     io::{FdOutputStream, IoChain, OutputStream},
     locale::set_libc_locales,
-    nix::isatty,
     panic::panic_handler,
     parse_constants::{ParseErrorList, ParseTreeFlags},
     parse_tree::ParsedSource,
@@ -53,21 +53,81 @@ use fish::{
     wutil::waccess,
 };
 use fish_common::{escape, save_term_foreground_process_group};
-use fish_widestring::{bytes2wcstring, osstr2wcstring, wcs2bytes};
+use fish_widestring::{bytes2wcstring, osstr2wcstring};
+#[cfg(unix)]
+use fish_widestring::wcs2bytes;
+#[cfg(unix)]
 use libc::{STDERR_FILENO, STDIN_FILENO};
+#[cfg(windows)]
+use fish_common::{STDERR_FILENO, STDIN_FILENO};
+#[cfg(unix)]
 use nix::{
     sys::resource::{UsageWho, getrusage},
     unistd::{AccessFlags, getpid},
 };
+#[cfg(windows)]
+#[allow(non_camel_case_types)]
+type AccessFlags = fish_sys::windows::AccessFlags;
+#[cfg(windows)]
+fn getpid() -> i32 {
+    std::process::id() as i32
+}
+#[cfg(unix)]
+fn isatty(fd: i32) -> bool {
+    fish::nix::isatty(fd)
+}
+#[cfg(windows)]
+use fish_sys::windows::isatty;
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::File,
     ops::ControlFlow,
-    os::unix::prelude::*,
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
+#[cfg(unix)]
+use std::os::unix::prelude::*;
+#[cfg(windows)]
+use std::os::windows::io::IntoRawHandle as _;
+
+/// Convert a command-line argument (a fish string) to an `OsString`.
+#[cfg(unix)]
+fn arg_to_osstring(s: &wstr) -> OsString {
+    OsString::from_vec(wcs2bytes(s))
+}
+
+/// Convert a command-line argument (a fish string) to an `OsString`.
+#[cfg(windows)]
+fn arg_to_osstring(s: &wstr) -> OsString {
+    fish_widestring::wcs2osstring(&s.to_owned())
+}
+
+/// Convert a script filename (as given on the command line) to an `OsStr` for opening.
+#[cfg(unix)]
+fn script_path_osstr(s: &wstr) -> OsString {
+    OsString::from_vec(wcs2bytes(s))
+}
+
+/// Convert a script filename (as given on the command line) to an `OsStr` for opening.
+#[cfg(windows)]
+fn script_path_osstr(s: &wstr) -> OsString {
+    fish_widestring::wcs2osstring(&s.to_owned())
+}
+
+/// Move an opened script file into the high fd range so it does not collide with user
+/// redirections. On Windows the pseudo-fd table never hands out low fds to children.
+#[cfg(unix)]
+fn script_file_from(f: File) -> nix::Result<File> {
+    heightenize_fd(f.into(), true).map(File::from)
+}
+
+/// Move an opened script file into the high fd range so it does not collide with user
+/// redirections. On Windows the pseudo-fd table never hands out low fds to children.
+#[cfg(windows)]
+fn script_file_from(f: File) -> Result<File, ()> {
+    Ok(f)
+}
 
 /// container to hold the options specified within the command line
 #[derive(Default, Debug)]
@@ -99,6 +159,7 @@ struct FishCmdOpts {
 
 /// Return a timeval converted to milliseconds.
 #[allow(clippy::unnecessary_cast)]
+#[cfg(unix)]
 fn nix_tv_to_ms(tv: nix::sys::time::TimeVal) -> i64 {
     // milliseconds per second
     let mut ms = tv.tv_sec() as i64 * 1000;
@@ -107,6 +168,7 @@ fn nix_tv_to_ms(tv: nix::sys::time::TimeVal) -> i64 {
     ms
 }
 
+#[cfg(unix)]
 fn print_rusage_self() {
     // `getrusage` should never fail with this usage.
     // If it does, it suggests a non-POSIX-compliant OS.
@@ -130,6 +192,12 @@ fn print_rusage_self() {
     eprintf!("     total time: %s ms\n", total_time.to_string());
     eprintf!("        max rss: %s KiB\n", rss_KiB.to_string());
     eprintf!("        signals: %s\n", signals.to_string());
+}
+
+/// Windows has no `getrusage`; report zeros where the shell would normally print usage.
+#[cfg(windows)]
+fn print_rusage_self() {
+    eprintf!("  rusage self: (unsupported on Windows)\n");
 }
 
 // Source the file config.fish in the given directory.
@@ -247,12 +315,8 @@ fn fish_parse_opt(args: &mut [WString], opts: &mut FishCmdOpts) -> ControlFlow<i
     let mut w = WGetopter::new(SHORT_OPTS, LONG_OPTS, &mut shim_args);
     while let Some(c) = w.next_opt() {
         match c {
-            'c' => opts
-                .batch_cmds
-                .push(OsString::from_vec(wcs2bytes(w.woptarg.unwrap()))),
-            'C' => opts
-                .postconfig_cmds
-                .push(OsString::from_vec(wcs2bytes(w.woptarg.unwrap()))),
+            'c' => opts.batch_cmds.push(arg_to_osstring(w.woptarg.unwrap())),
+            'C' => opts.postconfig_cmds.push(arg_to_osstring(w.woptarg.unwrap())),
             'd' => {
                 activate_flog_categories_by_pattern(w.woptarg.unwrap());
                 for cat in flog::categories::all_categories() {
@@ -261,7 +325,7 @@ fn fish_parse_opt(args: &mut [WString], opts: &mut FishCmdOpts) -> ControlFlow<i
                     }
                 }
             }
-            'o' => opts.debug_output = Some(OsString::from_vec(wcs2bytes(w.woptarg.unwrap()))),
+            'o' => opts.debug_output = Some(arg_to_osstring(w.woptarg.unwrap())),
             'f' => opts.features = w.woptarg.unwrap().to_owned(),
             'h' => opts.batch_cmds.push("__fish_print_help fish".into()),
             'i' => opts.is_interactive_session = true,
@@ -291,11 +355,10 @@ fn fish_parse_opt(args: &mut [WString], opts: &mut FishCmdOpts) -> ControlFlow<i
             }
             // "--profile" - this does not activate profiling right away,
             // rather it's done after startup is finished.
-            'p' => opts.profile_output = Some(OsString::from_vec(wcs2bytes(w.woptarg.unwrap()))),
+            'p' => opts.profile_output = Some(arg_to_osstring(w.woptarg.unwrap())),
             PROFILE_STARTUP_ARG => {
                 // With "--profile-startup" we immediately turn profiling on.
-                opts.profile_startup_output =
-                    Some(OsString::from_vec(wcs2bytes(w.woptarg.unwrap())));
+                opts.profile_startup_output = Some(arg_to_osstring(w.woptarg.unwrap()));
                 PROFILING_ACTIVE.store(true);
             }
             'P' => opts.enable_private_mode = true,
@@ -413,7 +476,10 @@ fn throwing_main() -> i32 {
             Ok(dbg_file) => {
                 // Rust sets O_CLOEXEC by default
                 // https://github.com/rust-lang/rust/blob/07438b0928c6691d6ee734a5a77823ec143be94d/library/std/src/sys/unix/fs.rs#L1059
+                #[cfg(unix)]
                 set_flog_file_fd(dbg_file.into_raw_fd());
+                #[cfg(windows)]
+                set_flog_file_fd(fish_sys::windows::track_handle(dbg_file.into_raw_handle() as _).unwrap_or(-1));
             }
             Err(e) => {
                 let debug_path_string = format!("{debug_path:?}");
@@ -538,19 +604,19 @@ fn throwing_main() -> i32 {
         parser.libdata_mut().exit_current_script = false;
     } else if my_optind == args.len() {
         // Implicitly interactive mode.
-        if opts.no_exec && isatty(libc::STDIN_FILENO) {
+        if opts.no_exec && isatty(STDIN_FILENO) {
             flog!(
                 error,
                 "no-execute mode enabled and no script given. Exiting"
             );
             // above line should always exit
-            return libc::EXIT_FAILURE;
+            return 1;
         }
-        res = reader_read(parser, libc::STDIN_FILENO, &IoChain::new());
+        res = reader_read(parser, STDIN_FILENO, &IoChain::new());
     } else {
         let filename = &args[my_optind];
-        let n = wcs2bytes(filename);
-        let path = OsStr::from_bytes(&n);
+        let path = script_path_osstr(filename);
+        let path = path.as_os_str();
         my_optind += 1;
         // Rust sets cloexec by default, see above
         match File::open(path) {
@@ -563,7 +629,7 @@ fn throwing_main() -> i32 {
                 eprintf!("%s\n", e);
             }
             Ok(f) => {
-                if let Ok(f) = heightenize_fd(f.into(), true).map(File::from) {
+                if let Ok(f) = script_file_from(f) {
                     let list = &args[my_optind..];
                     parser.set_var(
                         L!("argv"),
@@ -573,7 +639,18 @@ fn throwing_main() -> i32 {
                     let _filename_push = parser
                         .current_filename
                         .scoped_replace(Some(Arc::new(filename.to_owned())));
-                    res = reader_read(parser, f.as_raw_fd(), &IoChain::new());
+                    res = reader_read(parser, {
+                        #[cfg(unix)]
+                        {
+                            f.as_raw_fd()
+                        }
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::io::AsRawHandle as _;
+                            fish_sys::windows::track_handle(f.as_raw_handle() as _)
+                                .unwrap_or(-1)
+                        }
+                    }, &IoChain::new());
                     if res.is_err() {
                         flog!(
                             warning,
@@ -593,7 +670,19 @@ fn throwing_main() -> i32 {
 
     event::fire(
         parser,
-        Event::process_exit(Pid::from_nullable_pid_unchecked(getpid()), exit_status),
+        Event::process_exit(
+            {
+                #[cfg(unix)]
+                {
+                    Pid::from_nullable_pid_unchecked(getpid())
+                }
+                #[cfg(windows)]
+                {
+                    Pid::new(getpid())
+                }
+            },
+            exit_status,
+        ),
     );
 
     // Trigger any exit handlers.

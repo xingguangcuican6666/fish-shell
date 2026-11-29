@@ -132,6 +132,13 @@ impl<'a> ToArg<'a> for &'a WString {
     }
 }
 
+#[cfg(all(feature = "fish-sys", windows))]
+impl<'a> ToArg<'a> for &'a fish_sys::windows::Error {
+    fn to_arg(self) -> Arg<'a> {
+        Arg::String(self.to_string())
+    }
+}
+
 impl<'a> ToArg<'a> for &'a std::io::Error {
     fn to_arg(self) -> Arg<'a> {
         Arg::String(self.to_string())

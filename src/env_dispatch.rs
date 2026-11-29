@@ -495,7 +495,7 @@ pub fn use_posix_spawn() -> bool {
     USE_POSIX_SPAWN.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{TIMEZONE_VARNAME, handle_timezone_change};
     use crate::env::{EnvMode, EnvSetMode, EnvStack, getenv_lock, setenv_lock, unsetenv_lock};

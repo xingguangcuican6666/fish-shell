@@ -14,23 +14,36 @@ pub use wcstoi::{
     fish_wcstoi, fish_wcstol, fish_wcstol_radix, fish_wcstoul, wcstoi, wcstoi_opts, wcstoi_partial,
 };
 
-use crate::{fds::BorrowedFdFile, flog, signal::SigChecker};
+use crate::flog;
+#[cfg(unix)]
+use crate::{fds::BorrowedFdFile, signal::SigChecker};
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 use fish_util::perror;
 use fish_wcstringutil::join_strings;
+#[cfg(unix)]
+use fish_widestring::bytes2wcstring;
+#[cfg(unix)]
+use fish_widestring::wcs2zstring;
 use fish_widestring::{
-    IntoCharIter, L, WExt as _, WString, bytes2wcstring, fish_reserved_codepoint, osstr2wcstring,
-    str2bytes_callback, wcs2osstring, wcs2zstring, wstr,
+    IntoCharIter, L, WExt as _, WString, fish_reserved_codepoint, osstr2wcstring,
+    str2bytes_callback, wcs2osstring, wstr,
 };
+#[cfg(unix)]
 use nix::unistd::{self, AccessFlags};
+#[cfg(unix)]
+use std::os::unix::prelude::*;
+
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::{
-    ffi::OsStr,
     fs::{self, canonicalize},
     io,
-    os::unix::prelude::*,
 };
 
 /// Wide character version of opendir(). Note that opendir() is guaranteed to set close-on-exec by
 /// POSIX (hooray).
+#[cfg(unix)]
 pub fn wopendir(name: &wstr) -> *mut libc::DIR {
     let tmp = wcs2zstring(name);
     unsafe { libc::opendir(tmp.as_ptr()) }
@@ -38,36 +51,81 @@ pub fn wopendir(name: &wstr) -> *mut libc::DIR {
 
 /// Wide character version of stat().
 pub fn wstat(file_name: &wstr) -> io::Result<fs::Metadata> {
+    #[cfg(unix)]
     let tmp = wcs2osstring(file_name);
+    #[cfg(windows)]
+    let tmp = wcs2osstring(&fish_sys::path::to_native(file_name));
     fs::metadata(tmp)
 }
 
 /// Wide character version of lstat().
 pub fn lwstat(file_name: &wstr) -> io::Result<fs::Metadata> {
+    #[cfg(unix)]
     let tmp = wcs2osstring(file_name);
+    #[cfg(windows)]
+    let tmp = wcs2osstring(&fish_sys::path::to_native(file_name));
     fs::symlink_metadata(tmp)
 }
 
 /// Cover over fstat().
+#[cfg(unix)]
 pub fn fstat(fd: impl AsRawFd) -> io::Result<fs::Metadata> {
     let file = unsafe { BorrowedFdFile::from_raw_fd(fd.as_raw_fd()) };
     file.metadata()
 }
 
+/// Cover over fstat().
+#[cfg(windows)]
+pub fn fstat(fd: impl fish_sys::fd::AsRawFd) -> io::Result<fs::Metadata> {
+    let raw = fd.as_raw_fd();
+    let handle = fish_sys::windows::handle_for_fd(raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid fd"))?;
+    use std::os::windows::io::FromRawHandle as _;
+    let file = std::mem::ManuallyDrop::new(unsafe {
+        std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
+    });
+    file.metadata()
+}
+
 /// Wide character version of access().
+#[cfg(unix)]
 pub fn waccess(file_name: &wstr, amode: AccessFlags) -> nix::Result<()> {
     let tmp = wcs2osstring(file_name);
     nix::unistd::access(tmp.as_os_str(), amode)
 }
 
+/// Wide character version of access().
+///
+/// Windows has no per-file access() check. Windows ACLs do not map cleanly onto the POSIX
+/// read/write/execute bits, so this degrades to an existence check: the file is "accessible" iff
+/// it exists. Note fish's own executable search additionally consults PATHEXT.
+#[cfg(windows)]
+pub fn waccess(
+    file_name: &wstr,
+    _amode: fish_sys::windows::AccessFlags,
+) -> fish_sys::windows::Result<()> {
+    wstat(file_name)
+        .map(|_| ())
+        .map_err(|_| fish_sys::windows::Error::Other)
+}
+
 /// Wide character version of unlink().
 pub fn wunlink(file_name: &wstr) -> io::Result<()> {
+    #[cfg(unix)]
     let tmp = wcs2osstring(file_name);
+    #[cfg(windows)]
+    let tmp = wcs2osstring(&fish_sys::path::to_native(file_name));
     fs::remove_file(tmp)
 }
 
+#[cfg(unix)]
 pub fn perror_nix(s: &str, e: nix::errno::Errno) {
     eprintf!("%s: %s\n", s, e.desc());
+}
+
+#[cfg(windows)]
+pub fn perror_nix(s: &str, e: fish_sys::windows::Error) {
+    eprintf!("%s: %s\n", s, e);
 }
 
 pub fn perror_io(s: &str, e: &io::Error) {
@@ -88,8 +146,17 @@ pub fn wgetcwd() -> WString {
 /// Wide character version of readlink().
 pub fn wreadlink(file_name: &wstr) -> Option<WString> {
     _ = lwstat(file_name).ok()?;
-    match fs::read_link(wcs2osstring(file_name)) {
-        Ok(target) => Some(osstr2wcstring(target)),
+    #[cfg(unix)]
+    let tmp = wcs2osstring(file_name);
+    #[cfg(windows)]
+    let tmp = wcs2osstring(&fish_sys::path::to_native(file_name));
+    match fs::read_link(tmp) {
+        Ok(target) => {
+            let target = osstr2wcstring(target);
+            #[cfg(windows)]
+            let target = fish_sys::path::from_native(&target);
+            Some(target)
+        }
         Err(e) => {
             perror_io("readlink", &e);
             None
@@ -98,6 +165,7 @@ pub fn wreadlink(file_name: &wstr) -> Option<WString> {
 }
 
 /// Wide character realpath. The last path component does not need to be valid.
+#[cfg(unix)]
 pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
     if pathname.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
@@ -148,6 +216,56 @@ pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
     };
 
     Ok(bytes2wcstring(&real_path))
+}
+
+/// Wide character realpath. The last path component does not need to be valid.
+#[cfg(windows)]
+pub fn wrealpath(pathname: &wstr) -> io::Result<WString> {
+    if pathname.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+
+    // Strip trailing slashes. This treats "/a//" as equivalent to "/a" if /a is a non-directory.
+    let mut path = pathname.to_owned();
+    while path.char_count() > 1 && path.as_char_slice().last() == Some(&'/') {
+        path = path.slice_to(path.char_count() - 1).to_owned();
+    }
+
+    let native = fish_widestring::wcs2osstring(&fish_sys::path::to_native(&path));
+    let real_path = if let Ok(result) = canonicalize(&native) {
+        result
+    } else {
+        // Check if everything up to the last path component is valid.
+        match path.chars().rposition(|c| c == '/') {
+            Some(0) => {
+                // A single-component absolute path needs no conversion.
+                return Ok(path);
+            }
+            Some(idx) => {
+                let parent = canonicalize(fish_widestring::wcs2osstring(
+                    &fish_sys::path::to_native(path.slice_to(idx)),
+                ))?;
+                let mut real_path = fish_sys::path::from_native(&osstr2wcstring(parent));
+                if !real_path.ends_with('/') {
+                    real_path.push('/');
+                }
+                real_path.push_utfstr(path.slice_from(idx + 1));
+                return Ok(real_path);
+            }
+            None => {
+                // If there is no "/", this is a file in $PWD, so give the realpath to that.
+                let base = canonicalize(".")?;
+                let mut real_path = fish_sys::path::from_native(&osstr2wcstring(base));
+                if !real_path.ends_with('/') {
+                    real_path.push('/');
+                }
+                real_path.push_utfstr(&path);
+                return Ok(real_path);
+            }
+        }
+    };
+
+    Ok(fish_sys::path::from_native(&osstr2wcstring(real_path)))
 }
 
 /// Given an input path, "normalize" it:
@@ -322,6 +440,23 @@ pub fn wbasename(mut path: &wstr) -> &wstr {
     path
 }
 
+/// Windows has no signals; provide a checker that never reports cancellation so the shared
+/// write loop compiles unchanged.
+#[cfg(windows)]
+struct SigChecker;
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl SigChecker {
+    fn new_sighupintterm() -> Self {
+        SigChecker
+    }
+
+    fn check(&mut self) -> bool {
+        false
+    }
+}
+
 /// Write a wide string to a file descriptor. This avoids doing any additional allocation.
 /// Returns nothing when interrupted by ctrl-c or HUP.
 pub fn unescape_bytes_and_write_to_fd(input: impl IntoCharIter, fd: RawFd) -> Option<usize> {
@@ -335,13 +470,21 @@ pub fn unescape_bytes_and_write_to_fd(input: impl IntoCharIter, fd: RawFd) -> Op
     let mut total_written = 0;
 
     fn do_write(
-        sigcheck: &mut SigChecker,
+        #[cfg_attr(windows, allow(unused_variables))] sigcheck: &mut SigChecker,
         fd: RawFd,
         total_written: &mut usize,
         mut buf: &[u8],
     ) -> bool {
         while !buf.is_empty() {
-            let amt = match unistd::write(unsafe { BorrowedFd::borrow_raw(fd) }, buf) {
+            #[cfg(unix)]
+            let result: Result<usize, nix::Error> =
+                unistd::write(unsafe { BorrowedFd::borrow_raw(fd) }, buf);
+            // Note: fish_sys::write_loop() writes the whole buffer; we emulate a single write()
+            // here on Windows by writing as much as possible and reporting it all as written.
+            #[cfg(windows)]
+            let result: Result<usize, fish_sys::Error> =
+                fish_sys::write_loop(fd, buf).map(|()| buf.len());
+            let amt = match result {
                 Ok(amt) => amt,
                 Err(err) => {
                     // Some of our builtins emit multiple screens worth of data sent to a pager (the primary
@@ -355,13 +498,18 @@ pub fn unescape_bytes_and_write_to_fd(input: impl IntoCharIter, fd: RawFd) -> Op
                     // We're currently going with the latter, especially seeing as no callers currently
                     // check the result of `append()` (since it was always a void function before).
                     match err {
+                        #[cfg(unix)]
                         nix::errno::Errno::EINTR => {
                             if !sigcheck.check() {
                                 continue;
                             }
                         }
+                        #[cfg(unix)]
                         nix::errno::Errno::EPIPE => (),
-                        _ => perror("write"),
+                        #[cfg(windows)]
+                        fish_sys::Error::EINTR | fish_sys::Error::EWOULDBLOCK => (),
+                        #[allow(unreachable_patterns)]
+                        _ => perror("write", err),
                     }
                     return false;
                 }
@@ -452,9 +600,14 @@ mod tests {
     use super::{
         normalize_path, unescape_bytes_and_write_to_fd, wbasename, wdirname, wstr_offset_in,
     };
+    #[cfg(not(unix))]
+    use crate::prelude::*;
+    #[cfg(unix)]
     use crate::{prelude::*, tests::prelude::*};
     use fish_widestring::bytes2wcstring;
+    #[cfg(unix)]
     use rand::RngExt as _;
+    #[cfg(unix)]
     use std::{
         fs::OpenOptions,
         io::{Read as _, Seek as _},
@@ -643,7 +796,10 @@ mod tests {
         }
 
         // Ensure strings which greatly exceed PATH_MAX still work (#7837).
+        #[cfg(unix)]
         const PATH_MAX: usize = libc::PATH_MAX as usize;
+        #[cfg(windows)]
+        const PATH_MAX: usize = 260;
         let mut longpath = WString::new();
         longpath.reserve(PATH_MAX * 2 + 10);
         while longpath.char_count() <= PATH_MAX * 2 {
@@ -656,6 +812,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     #[serial]
     fn test_wwrite_to_fd() {
         test_init();

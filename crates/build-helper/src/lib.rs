@@ -1,4 +1,7 @@
-use std::{borrow::Cow, env, os::unix::ffi::OsStrExt as _, path::Path};
+use std::{borrow::Cow, env, path::Path};
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 
 pub fn env_var(name: &str) -> Option<String> {
     let err = match env::var(name) {
@@ -9,9 +12,13 @@ pub fn env_var(name: &str) -> Option<String> {
     match err {
         NotPresent => None,
         NotUnicode(os_string) => {
+            #[cfg(unix)]
+            let debug = os_string.as_bytes();
+            #[cfg(windows)]
+            let debug = os_string.to_string_lossy();
             panic!(
                 "Environment variable {name} is not valid Unicode: {:?}",
-                os_string.as_bytes()
+                debug
             )
         }
     }

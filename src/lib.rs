@@ -41,6 +41,7 @@ pub mod key;
 pub mod kill;
 pub mod locale;
 pub mod localization;
+// `nix` here is fish's own thin wrapper over a few libc calls, not the `nix` crate.
 pub mod nix;
 pub mod null_terminated_array;
 pub mod operation_context;
@@ -72,6 +73,7 @@ pub mod tinyexpr;
 pub mod tokenizer;
 pub mod topic_monitor;
 pub mod trace;
+#[cfg(unix)]
 pub mod tty_handoff;
 pub mod universal_notifier;
 pub mod wait_handle;

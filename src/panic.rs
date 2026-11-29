@@ -1,7 +1,9 @@
 use crate::{common::get_program_name, nix::isatty, threads::is_main_thread};
 use fish_common::read_blocked;
+#[cfg(not(windows))]
 use libc::STDIN_FILENO;
-use nix::unistd::getpid;
+#[cfg(windows)]
+use fish_common::STDIN_FILENO;
 use std::{
     panic::{UnwindSafe, set_hook, take_hook},
     sync::{
@@ -10,6 +12,16 @@ use std::{
     },
     time::Duration,
 };
+
+/// Our process ID, for display in the panic message.
+#[cfg(not(windows))]
+fn current_pid_display() -> i32 {
+    nix::unistd::getpid().as_raw()
+}
+#[cfg(windows)]
+fn current_pid_display() -> u32 {
+    std::process::id()
+}
 
 pub static AT_EXIT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -42,7 +54,10 @@ pub fn panic_handler(main: impl FnOnce() -> i32 + UnwindSafe) -> ! {
                 eprintf!("\n");
                 std::thread::sleep(Duration::from_secs(1));
             } else {
-                eprintf!(" Debug PID %d or press Enter to exit\n", getpid().as_raw());
+                eprintf!(
+                    " Debug PID %d or press Enter to exit\n",
+                    current_pid_display()
+                );
                 let mut buf = [0_u8; 1];
                 while let Ok(n) = read_blocked(STDIN_FILENO, &mut buf) {
                     if n == 0 || matches!(buf[0], b'q' | b'\n' | b'\r') {

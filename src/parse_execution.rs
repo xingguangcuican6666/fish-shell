@@ -52,7 +52,15 @@ use crate::{
 };
 use fish_common::{ScopeGuard, escape, help_section, truncate_at_nul};
 use fish_widestring::WExt as _;
+#[cfg(unix)]
 use libc::{EXIT_SUCCESS, STDERR_FILENO, STDOUT_FILENO, c_int};
+#[cfg(windows)]
+use fish_common::{STDERR_FILENO, STDOUT_FILENO};
+#[cfg(windows)]
+use std::os::raw::c_int;
+#[cfg(windows)]
+const EXIT_SUCCESS: c_int = 0;
+#[cfg(unix)]
 use nix::errno::Errno;
 use std::{io::ErrorKind, rc::Rc, sync::Arc};
 
@@ -258,7 +266,11 @@ impl ExecutionContext {
             // but this mainly applies to EACCES. We could also feasibly get:
             // ELOOP
             // ENAMETOOLONG
-            if matches!(Errno::try_from(err), Ok(Errno::ENOTDIR)) {
+            #[cfg(unix)]
+            let not_a_directory = matches!(Errno::try_from(err), Ok(Errno::ENOTDIR));
+            #[cfg(windows)]
+            let not_a_directory = false;
+            if not_a_directory {
                 // If the original command did not include a "/", assume we found it via $PATH.
                 let src = self.node_source(&statement.command);
                 if !src.contains('/') {

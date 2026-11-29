@@ -21,11 +21,15 @@ use fish_wcstringutil::{
     strip_executable_suffix,
 };
 use fish_widestring::{ANY_CHAR, ANY_STRING, ANY_STRING_RECURSIVE};
+#[cfg(unix)]
 use nix::unistd::AccessFlags;
+#[cfg(windows)]
+use fish_sys::AccessFlags;
 use std::{
     borrow::Cow, cell::LazyCell, cmp::Ordering, collections::HashSet,
-    os::unix::fs::MetadataExt as _,
 };
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 
 localizable_consts!(
     COMPLETE_EXEC_DESC "command"
@@ -367,8 +371,19 @@ fn wildcard_test_flags_then_complete(
     if let Some(filepath_stripped) = strip_executable_suffix(filepath) {
         let stripped_filename_len = filename.len() - (filepath.len() - filepath_stripped.len());
         if wc.len() <= stripped_filename_len && *is_executable {
-            let stat_stripped = lwstat(filepath_stripped).map(|stat| (stat.dev(), stat.ino()));
-            let stat = filepath_stat.as_ref().map(|stat| (stat.dev(), stat.ino()));
+            #[cfg(unix)]
+            let (stat_stripped, stat) = (
+                lwstat(filepath_stripped).map(|stat| (stat.dev(), stat.ino())),
+                filepath_stat.as_ref().map(|stat| (stat.dev(), stat.ino())),
+            );
+            // Windows has no (dev, ino); compare full file identities instead.
+            #[cfg(windows)]
+            let stat_stripped =
+                lwstat(filepath_stripped).map(|md| crate::wutil::FileId::from_md(&md));
+            #[cfg(windows)]
+            let stat = filepath_stat
+                .as_ref()
+                .map(|md| crate::wutil::FileId::from_md(md));
 
             // TODO(MSRV>=1.88): feature(let_chains)
             //   if let Ok(stat_stripped) = stat_stripped
@@ -875,7 +890,7 @@ mod expander {
             // Ensure we don't fall into a symlink loop.
             // Ideally we would compare both devices and inodes, but devices require a stat call, so we
             // use inodes exclusively.
-            let mut visited_inodes: HashSet<libc::ino_t> = HashSet::new();
+            let mut visited_inodes = HashSet::new();
 
             loop {
                 let mut unique_entry = WString::new();
