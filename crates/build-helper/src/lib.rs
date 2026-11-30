@@ -29,6 +29,20 @@ pub fn workspace_root() -> &'static Path {
     manifest_dir.ancestors().nth(2).unwrap()
 }
 
+/// Read the `version` of the main fish package out of the workspace `Cargo.toml`.
+///
+/// Windows cannot run `build_tools/git_version_gen.sh` (there is no `sh`), so that is the
+/// fallback when no released tag is available there.
+pub fn cargo_package_version() -> Option<String> {
+    let manifest = std::fs::read_to_string(workspace_root().join("Cargo.toml")).ok()?;
+    manifest
+        .lines()
+        .filter_map(|line| line.strip_prefix("version = \""))
+        .filter_map(|rest| rest.split('"').next())
+        .next()
+        .map(str::to_owned)
+}
+
 fn cargo_target_dir() -> Cow<'static, Path> {
     option_env!("CARGO_TARGET_DIR")
         .map(|d| Cow::Borrowed(Path::new(d)))

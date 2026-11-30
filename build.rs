@@ -189,13 +189,30 @@ fn setup_paths() {
 
 fn get_version() -> String {
     use std::process::Command;
-    String::from_utf8(
-        Command::new("build_tools/git_version_gen.sh")
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim_ascii_end()
-    .to_owned()
+    let fallback = || {
+        fish_build_helper::cargo_package_version().expect(
+            "build_tools/git_version_gen.sh cannot be run on this host and Cargo.toml has no version",
+        )
+    };
+
+    // On a POSIX host the shell script is the authoritative source: it appends the `git describe`
+    // suffix that CMake/CI expect. Windows cannot execute it directly (there is no `sh`), so fall
+    // back to the version in Cargo.toml there.
+    if cfg!(windows) {
+        return fallback();
+    }
+
+    let mut output = match Command::new("build_tools/git_version_gen.sh").output() {
+        Ok(output) if output.status.success() => output,
+        _ => return fallback(),
+    };
+    let Ok(version) = String::from_utf8(output.stdout.split_off(0)) else {
+        return fallback();
+    };
+    let version = version.trim().to_owned();
+    if version.is_empty() {
+        fallback()
+    } else {
+        version
+    }
 }
