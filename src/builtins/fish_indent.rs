@@ -28,14 +28,13 @@ use fish_wgetopt::{ArgType, WGetopter, WOption, wopt};
 use fish_widestring::{INTERNAL_SEPARATOR, bytes2wcstring, osstr2wcstring, wcs2bytes};
 #[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::{
     fmt::Write as _,
     fs,
     io::{Read, Write as _},
 };
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt as _;
-
 
 /// Note: this got somewhat more complicated after introducing the new AST, because that AST no
 /// longer encodes detailed lexical information (e.g. every newline). This feels more complex

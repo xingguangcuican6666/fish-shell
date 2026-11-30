@@ -635,6 +635,15 @@ pub fn init() {
         .unwrap();
 }
 
+pub fn try_principal() -> Option<&'static TopicMonitor> {
+    let principal = PRINCIPAL.load(Ordering::Acquire);
+    if principal.is_null() {
+        return None;
+    }
+    // SAFETY: This has been initialized with release ordering.
+    Some(unsafe { &*principal })
+}
+
 pub fn principal() -> &'static TopicMonitor {
     let principal = PRINCIPAL.load(Ordering::Acquire);
     assert!(

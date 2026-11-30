@@ -1,9 +1,9 @@
 use fish_common::{assert_send, assert_sync};
 #[cfg(unix)]
 use std::ffi::CStr;
-use std::ffi::c_char;
 #[cfg(unix)]
 use std::ffi::CString;
+use std::ffi::c_char;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr;

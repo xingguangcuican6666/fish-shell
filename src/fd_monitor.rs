@@ -5,10 +5,10 @@ use crate::threads::assert_is_background_thread;
 use crate::wutil::perror_nix;
 use cfg_if::cfg_if;
 use fish_common::exit_without_destructors;
-#[cfg(unix)]
-use fish_util::perror;
 #[cfg(windows)]
 use fish_sys::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+#[cfg(unix)]
+use fish_util::perror;
 #[cfg(unix)]
 use nix::errno::Errno;
 #[cfg(unix)]

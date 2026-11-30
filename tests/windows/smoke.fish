@@ -15,10 +15,16 @@
 set -g failures 0
 set -g fish_exe (status fish-path)
 
+# Every check runs in a child fish whose working directory is the repository, so scratch files
+# must go to %TEMP% (never $PWD); this also keeps the checkout clean.
+set -g scratch (path normalize $TEMP)
+or set -g scratch (path normalize $TMP)
+
 # run_in_child SCRIPT — run SCRIPT with a fresh fish. The child gets the path of the fish
 # binary under test in $__fish_exe, so nested shells do not depend on PATH.
 function run_in_child
-    set -l prelude "set -g __fish_exe " (string escape -- $fish_exe) "; "
+    set -l prelude "set -g __fish_exe " (string escape -- $fish_exe) \
+        "; set -g __scratch " (string escape -- $scratch) "; "
     $fish_exe -c "$prelude$argv[1]" | string collect
 end
 
@@ -53,7 +59,7 @@ check 'pipe into source' 'piped-ok' '
 
 # Redirection, reading back through fish paths.
 check 'redirection round trip' 'first second' '
-    set d $PWD/smoke-(random)
+    set d $__scratch/smoke-(random)
     echo first > $d.txt
     echo second >> $d.txt
     read -z -l < $d.txt | string join " "
@@ -62,7 +68,7 @@ check 'redirection round trip' 'first second' '
 
 # Globbing over a virtual path with a drive-rooted component.
 check 'glob through drive root' 1 '
-    set d $PWD/smoke-glob-(random)
+    set d $__scratch/smoke-glob-(random)
     echo x > $d.txt
     set -l matched 0
     string match -qr "smoke-glob-" -- $d*; and set matched 1
@@ -71,7 +77,7 @@ check 'glob through drive root' 1 '
 
 # Sourcing a file by its virtual path.
 check 'source through drive root' 'from-script' '
-    set d $PWD/smoke-src-(random)
+    set d $__scratch/smoke-src-(random)
     echo "echo from-script" > $d.fish
     source $d.fish
     command -q rm; and rm -f $d.fish
@@ -90,10 +96,13 @@ check 'command substitution x2' 'a b' '
     echo (printf "a") (printf "b")'
 
 # On Windows, exit codes are 32-bit and must not be clamped to 255 (Windows keeps the
-# low byte in $? but fish reports the full value).
-if set -q SYSTEMROOT
+# low byte in $? but fish reports the full value). Fish variables are case-sensitive even
+# though Windows environment lookups are not, so this must be `SystemRoot`.
+if set -q SystemRoot
     check 'exit code above 255' '300' '
         $__fish_exe -c "exit 300"; echo $status'
+    check 'large exit code from a function' '300' '
+        function g; return 300; end; g; echo $status'
 end
 
 # External programs: the smoke test must run somewhere that has at least one of these.
@@ -120,7 +129,7 @@ check 'redirect onto a directory' '1' '
 
 # Universal variables must survive across processes (file locking + atomic rename).
 check 'uvar round trip' 'value' '
-    set -gx XDG_CONFIG_HOME $PWD/smoke-cfg-(random)
+    set -gx XDG_CONFIG_HOME $__scratch/smoke-cfg-(random)
     $__fish_exe -c "set -U smoke_test value"
     $__fish_exe -c "echo \$smoke_test"
     command -q rm; and rm -rf $XDG_CONFIG_HOME

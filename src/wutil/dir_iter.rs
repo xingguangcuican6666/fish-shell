@@ -1,11 +1,11 @@
 use crate::wutil::DevInode;
 #[cfg(unix)]
 use cfg_if::cfg_if;
+#[cfg(windows)]
+use fish_widestring::L;
 #[cfg(unix)]
 use fish_widestring::bytes2wcstring;
 use fish_widestring::{WString, wstr};
-#[cfg(windows)]
-use fish_widestring::L;
 use std::{cell::Cell, io};
 
 #[cfg(unix)]

@@ -7,23 +7,23 @@ use crate::{
 };
 #[cfg(windows)]
 use fish_sys::open_lock_file;
+#[cfg(windows)]
+use fish_sys::{Error as WinError, Mode, OFlag};
 use fish_tempfile::random_filename;
-use fish_widestring::{osstr2wcstring, wcs2osstring};
 #[cfg(not(windows))]
 use fish_widestring::wcs2bytes;
+use fish_widestring::{osstr2wcstring, wcs2osstring};
 #[cfg(not(windows))]
 use libc::{LOCK_EX, LOCK_SH, c_int};
 #[cfg(not(windows))]
 use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
-#[cfg(windows)]
-use fish_sys::{Error as WinError, OFlag, Mode};
+#[cfg(not(windows))]
+use std::ffi::OsString;
 #[cfg(not(windows))]
 use std::os::{
     fd::AsRawFd as _,
     unix::{ffi::OsStringExt as _, fs::MetadataExt as _},
 };
-#[cfg(not(windows))]
-use std::ffi::OsString;
 use std::{
     fs::{File, OpenOptions},
     path::PathBuf,
@@ -48,9 +48,7 @@ fn create_temporary_file(original_path: &wstr) -> std::io::Result<(File, WString
     let original_path = PathBuf::from(OsString::from_vec(wcs2bytes(original_path)));
     // Windows paths are translated to native form first.
     #[cfg(windows)]
-    let original_path = PathBuf::from(wcs2osstring(&fish_sys::path::to_native(
-        original_path,
-    )));
+    let original_path = PathBuf::from(wcs2osstring(&fish_sys::path::to_native(original_path)));
     // original path must be a valid file path, so file_name should never return None.
     let prefix = original_path.file_name().unwrap().to_owned();
     let dir = original_path.parent().unwrap();
@@ -303,11 +301,7 @@ mod win_lock {
             };
             inner().writer_cv.notify_all();
             drop(state);
-            if last {
-                unlock_low(fd)
-            } else {
-                Ok(())
-            }
+            if last { unlock_low(fd) } else { Ok(()) }
         }
     }
 }
@@ -375,17 +369,14 @@ impl LockedFile {
         // We start by locking the directory.
         // This is required to avoid racing modifications by other threads/processes.
         #[cfg(not(windows))]
-        let dir_fd = wopen_cloexec(dir_path, OFlag::O_RDONLY, Mode::empty())
-            .map_err(io_error_from_open)?;
+        let dir_fd =
+            wopen_cloexec(dir_path, OFlag::O_RDONLY, Mode::empty()).map_err(io_error_from_open)?;
         // Windows has no way to lock a directory handle. Instead, lock a dedicated anchor file
         // next to the data file; every fish instance locking the same directory contends on it.
         // `win_lock` additionally serializes threads inside one process, since `LockFileEx` locks
         // are not re-entrant.
         #[cfg(windows)]
-        let lock = win_lock::lock(
-            dir_path,
-            matches!(locking_mode, LockingMode::Exclusive(_)),
-        )?;
+        let lock = win_lock::lock(dir_path, matches!(locking_mode, LockingMode::Exclusive(_)))?;
 
         {
             // Cygwin's `flock` is currently not thread safe (#11933)
@@ -517,8 +508,8 @@ where
     for _ in 0..max_attempts {
         // If we cannot open the file, there is nothing we can do,
         // so just return immediately.
-        let file = wopen_cloexec(path, OFlag::O_RDONLY, Mode::empty())
-            .map_err(io_error_from_open)?;
+        let file =
+            wopen_cloexec(path, OFlag::O_RDONLY, Mode::empty()).map_err(io_error_from_open)?;
         let initial_file_id = file_id_for_file(&file)?;
         let loaded_data = match load(&file, initial_file_id.clone()) {
             Ok(update_data) => update_data,

@@ -7,20 +7,20 @@ use crate::parse_constants::SOURCE_OFFSET_INVALID;
 use crate::parser_keywords::parser_keywords_is_subcommand;
 use crate::prelude::*;
 use crate::redirection::RedirectionMode;
-use fish_feature_flags::{FeatureFlag, feature_test};
-#[cfg(unix)]
-use libc::{STDIN_FILENO, STDOUT_FILENO};
 #[cfg(windows)]
 use fish_common::{STDIN_FILENO, STDOUT_FILENO};
-#[cfg(unix)]
-use nix::fcntl::OFlag;
+use fish_feature_flags::{FeatureFlag, feature_test};
 #[cfg(windows)]
 use fish_sys::OFlag;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
+#[cfg(unix)]
+use libc::{STDIN_FILENO, STDOUT_FILENO};
+#[cfg(unix)]
+use nix::fcntl::OFlag;
 use std::ops::Range;
 #[cfg(unix)]
 use std::os::fd::RawFd;
-#[cfg(windows)]
-use fish_sys::fd::RawFd;
 
 /// Token types. XXX Why this isn't ParseTokenType, I'm not really sure.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1159,10 +1159,10 @@ pub fn variable_assignment_equals_pos(txt: &wstr) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::STDOUT_FILENO;
     use super::{PipeOrRedir, TokFlags, TokenType, Tokenizer, TokenizerError};
     use crate::prelude::*;
     use crate::redirection::RedirectionMode;
-    use super::STDOUT_FILENO;
     #[cfg(unix)]
     use libc::STDERR_FILENO;
     #[cfg(windows)]

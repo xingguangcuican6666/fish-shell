@@ -11,14 +11,14 @@ use crate::path::path_apply_working_directory;
 use crate::wutil::{
     file_id_for_path, lwstat, normalize_path, waccess, wbasename, wdirname, wrealpath, wstat,
 };
+#[cfg(windows)]
+use fish_sys::windows::AccessFlags;
 use fish_util::wcsfilecmp_glob;
 use fish_wcstringutil::split_string_tok;
 #[cfg(unix)]
 use libc::{PATH_MAX, S_ISGID, S_ISUID, mode_t};
 #[cfg(unix)]
 use nix::unistd::{AccessFlags, Gid, Uid};
-#[cfg(windows)]
-use fish_sys::windows::AccessFlags;
 
 /// Windows paths are limited to 32,767 UTF-16 code units (with `\\?\` prefixes).
 #[cfg(windows)]

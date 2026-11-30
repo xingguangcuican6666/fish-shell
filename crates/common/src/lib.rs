@@ -9,9 +9,9 @@ use fish_widestring::{
 #[cfg(unix)]
 use libc::{SIG_IGN, SIGTTOU};
 #[cfg(unix)]
-use nix::unistd;
-#[cfg(unix)]
 pub use libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
+#[cfg(unix)]
+use nix::unistd;
 use std::{
     cell::{Cell, RefCell},
     env,
@@ -26,13 +26,13 @@ use std::{
 };
 
 #[cfg(unix)]
-#[allow(unused_imports)]
-use std::sync::atomic::AtomicI32;
-#[cfg(unix)]
 use std::os::{
     fd::{AsRawFd, BorrowedFd, RawFd},
     unix::ffi::OsStrExt as _,
 };
+#[cfg(unix)]
+#[allow(unused_imports)]
+use std::sync::atomic::AtomicI32;
 
 /// On Windows, file descriptors are plain (pseudo-)integers managed by `fish-sys`.
 #[cfg(windows)]

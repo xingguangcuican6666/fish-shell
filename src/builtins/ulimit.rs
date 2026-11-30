@@ -108,26 +108,101 @@ mod imp {
     /// Array of resource_t structs, describing all known resource types.
     pub static RESOURCE_ARR: LazyLock<Box<[Resource]>> = LazyLock::new(|| {
         let resources_info = [
-            (limits::SBSIZE, L!("Maximum size of socket buffers"), 'b', 1024),
-            (limits::CORE, L!("Maximum size of core files created"), 'c', 1024),
-            (limits::DATA, L!("Maximum size of a process’s data segment"), 'd', 1024),
+            (
+                limits::SBSIZE,
+                L!("Maximum size of socket buffers"),
+                'b',
+                1024,
+            ),
+            (
+                limits::CORE,
+                L!("Maximum size of core files created"),
+                'c',
+                1024,
+            ),
+            (
+                limits::DATA,
+                L!("Maximum size of a process’s data segment"),
+                'd',
+                1024,
+            ),
             (limits::NICE, L!("Control of maximum nice priority"), 'e', 1),
-            (limits::FSIZE, L!("Maximum size of files created by the shell"), 'f', 1024),
-            (limits::SIGPENDING, L!("Maximum number of pending signals"), 'i', 1),
-            (limits::MEMLOCK, L!("Maximum size that may be locked into memory"), 'l', 1024),
+            (
+                limits::FSIZE,
+                L!("Maximum size of files created by the shell"),
+                'f',
+                1024,
+            ),
+            (
+                limits::SIGPENDING,
+                L!("Maximum number of pending signals"),
+                'i',
+                1,
+            ),
+            (
+                limits::MEMLOCK,
+                L!("Maximum size that may be locked into memory"),
+                'l',
+                1024,
+            ),
             (limits::RSS, L!("Maximum resident set size"), 'm', 1024),
-            (limits::NOFILE, L!("Maximum number of open file descriptors"), 'n', 1),
-            (limits::MSGQUEUE, L!("Maximum bytes in POSIX message queues"), 'q', 1024),
-            (limits::RTPRIO, L!("Maximum realtime scheduling priority"), 'r', 1),
+            (
+                limits::NOFILE,
+                L!("Maximum number of open file descriptors"),
+                'n',
+                1,
+            ),
+            (
+                limits::MSGQUEUE,
+                L!("Maximum bytes in POSIX message queues"),
+                'q',
+                1024,
+            ),
+            (
+                limits::RTPRIO,
+                L!("Maximum realtime scheduling priority"),
+                'r',
+                1,
+            ),
             (limits::STACK, L!("Maximum stack size"), 's', 1024),
-            (limits::CPU, L!("Maximum amount of CPU time in seconds"), 't', 1),
-            (limits::NPROC, L!("Maximum number of processes available to current user"), 'u', 1),
-            (limits::AS, L!("Maximum amount of virtual memory available to each process"), 'v', 1024),
+            (
+                limits::CPU,
+                L!("Maximum amount of CPU time in seconds"),
+                't',
+                1,
+            ),
+            (
+                limits::NPROC,
+                L!("Maximum number of processes available to current user"),
+                'u',
+                1,
+            ),
+            (
+                limits::AS,
+                L!("Maximum amount of virtual memory available to each process"),
+                'v',
+                1024,
+            ),
             (limits::SWAP, L!("Maximum swap space"), 'w', 1024),
-            (limits::RTTIME, L!("Maximum contiguous realtime CPU time"), 'y', 1),
+            (
+                limits::RTTIME,
+                L!("Maximum contiguous realtime CPU time"),
+                'y',
+                1,
+            ),
             (limits::KQUEUES, L!("Maximum number of kqueues"), 'K', 1),
-            (limits::NPTS, L!("Maximum number of pseudo-terminals"), 'P', 1),
-            (limits::NTHR, L!("Maximum number of simultaneous threads"), 'T', 1),
+            (
+                limits::NPTS,
+                L!("Maximum number of pseudo-terminals"),
+                'P',
+                1,
+            ),
+            (
+                limits::NTHR,
+                L!("Maximum number of simultaneous threads"),
+                'T',
+                1,
+            ),
         ];
 
         let unknown = -1;
@@ -525,26 +600,126 @@ mod windows_imp {
     }
 
     static RESOURCES: &[Resource] = &[
-        Resource { desc: L!("Maximum size of socket buffers"), switch_char: 'b', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum size of core files created"), switch_char: 'c', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum size of a process’s data segment"), switch_char: 'd', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Control of maximum nice priority"), switch_char: 'e', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum size of files created by the shell"), switch_char: 'f', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum number of pending signals"), switch_char: 'i', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum size that may be locked into memory"), switch_char: 'l', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum resident set size"), switch_char: 'm', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum number of open file descriptors"), switch_char: 'n', multiplier: 1, kind: Kind::Streams },
-        Resource { desc: L!("Maximum bytes in POSIX message queues"), switch_char: 'q', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum realtime scheduling priority"), switch_char: 'r', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum stack size"), switch_char: 's', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum amount of CPU time in seconds"), switch_char: 't', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum number of processes available to current user"), switch_char: 'u', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum amount of virtual memory available to each process"), switch_char: 'v', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum swap space"), switch_char: 'w', multiplier: 1024, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum contiguous realtime CPU time"), switch_char: 'y', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum number of kqueues"), switch_char: 'K', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum number of pseudo-terminals"), switch_char: 'P', multiplier: 1, kind: Kind::Unsupported },
-        Resource { desc: L!("Maximum number of simultaneous threads"), switch_char: 'T', multiplier: 1, kind: Kind::Unsupported },
+        Resource {
+            desc: L!("Maximum size of socket buffers"),
+            switch_char: 'b',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum size of core files created"),
+            switch_char: 'c',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum size of a process’s data segment"),
+            switch_char: 'd',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Control of maximum nice priority"),
+            switch_char: 'e',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum size of files created by the shell"),
+            switch_char: 'f',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum number of pending signals"),
+            switch_char: 'i',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum size that may be locked into memory"),
+            switch_char: 'l',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum resident set size"),
+            switch_char: 'm',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum number of open file descriptors"),
+            switch_char: 'n',
+            multiplier: 1,
+            kind: Kind::Streams,
+        },
+        Resource {
+            desc: L!("Maximum bytes in POSIX message queues"),
+            switch_char: 'q',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum realtime scheduling priority"),
+            switch_char: 'r',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum stack size"),
+            switch_char: 's',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum amount of CPU time in seconds"),
+            switch_char: 't',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum number of processes available to current user"),
+            switch_char: 'u',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum amount of virtual memory available to each process"),
+            switch_char: 'v',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum swap space"),
+            switch_char: 'w',
+            multiplier: 1024,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum contiguous realtime CPU time"),
+            switch_char: 'y',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum number of kqueues"),
+            switch_char: 'K',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum number of pseudo-terminals"),
+            switch_char: 'P',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
+        Resource {
+            desc: L!("Maximum number of simultaneous threads"),
+            switch_char: 'T',
+            multiplier: 1,
+            kind: Kind::Unsupported,
+        },
     ];
 
     /// The resource selected by a command line switch.
@@ -583,7 +758,11 @@ mod windows_imp {
                 continue;
             };
             width = width.max(fish_wcswidth(resource.desc).unwrap_or_default());
-            let unit = if resource.multiplier == 1 { "(" } else { "(kB, " };
+            let unit = if resource.multiplier == 1 {
+                "("
+            } else {
+                "(kB, "
+            };
             streams.out.append(&sprintf!(
                 "%-*s %10s-%c) ",
                 width,
@@ -591,7 +770,9 @@ mod windows_imp {
                 unit,
                 resource.switch_char,
             ));
-            streams.out.appendln(&sprintf!("%u", l / resource.multiplier));
+            streams
+                .out
+                .appendln(&sprintf!("%u", l / resource.multiplier));
         }
     }
 

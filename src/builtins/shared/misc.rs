@@ -443,8 +443,10 @@ pub fn builtin_run(parser: &mut Parser, argv: &mut [&wstr], streams: &mut IoStre
         code = err_ret;
     }
 
-    // The exit code is cast to an 8-bit unsigned integer, so saturate to 255. Otherwise,
-    // multiples of 256 are reported as 0.
+    // POSIX casts the exit code to an 8-bit unsigned integer, so saturate to 255. Otherwise,
+    // multiples of 256 are reported as 0. Windows exit codes are 32-bit and `ProcStatus` records
+    // the whole value, so there is nothing to saturate.
+    #[cfg(not(windows))]
     if code > 255 {
         code = 255;
     }

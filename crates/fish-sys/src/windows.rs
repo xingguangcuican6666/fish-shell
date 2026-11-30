@@ -10,6 +10,11 @@
 //!
 //! See `doc_internal/windows-port.md` for the full design.
 
+// Win32 `HANDLE`s are raw pointers (`*mut c_void`), and just about every function here forwards
+// one to an `unsafe` Win32 call. Wrapping all of them in `unsafe fn` would not add any safety:
+// the handles come from fish's own fd table or from `GetStdHandle`, never from foreign code.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use fish_widestring::prelude::*;
 use std::{
     collections::BTreeMap,
@@ -266,6 +271,8 @@ fn std_handle(fd: i32) -> Option<HANDLE> {
         _ => return None,
     };
     let handle = unsafe { GetStdHandle(id) };
+    // `NULL` means the process has no such standard handle; `INVALID_HANDLE_VALUE` means one was
+    // given but is invalid. Both read as "not a descriptor".
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         None
     } else {
@@ -373,7 +380,9 @@ pub fn open(path: &wstr, flags: OFlag, _mode: Mode) -> Result<i32> {
     let is_null = is_native_null_path(path);
     // Opening a directory succeeds at the Win32 level, but writing to it fails later with a
     // confusing error. POSIX open() reports EISDIR, so do the same here.
-    if !is_null && std::fs::metadata(fish_widestring::wcs2osstring(&native)).is_ok_and(|md| md.is_dir()) {
+    if !is_null
+        && std::fs::metadata(fish_widestring::wcs2osstring(&native)).is_ok_and(|md| md.is_dir())
+    {
         return Err(Error::EISDIR);
     }
     let result = if is_null {
@@ -577,10 +586,26 @@ pub fn wait_readable(fd: i32, timeout_ms: u32) -> Result<bool> {
     let Some(handle) = handle_for_fd(fd) else {
         return Err(Error::Other);
     };
-    // Console handles are always signalled; they cannot be waited on meaningfully.
+    // Console handles cannot be waited on, and `WaitForSingleObject` would report them as
+    // signalled even with no input. Poll the console's input queue instead.
     let mut mode = 0u32;
     if unsafe { windows_sys::Win32::System::Console::GetConsoleMode(handle, &mut mode) } != 0 {
-        return Ok(true);
+        if console_input::has_pending(fd) {
+            return Ok(true);
+        }
+        if timeout_ms == 0 {
+            return Ok(false);
+        }
+        let start = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if console_input::has_pending(fd) {
+                return Ok(true);
+            }
+            if timeout_ms != u32::MAX && start.elapsed().as_millis() >= u128::from(timeout_ms) {
+                return Ok(false);
+            }
+        }
     }
     let timeout = if timeout_ms == u32::MAX {
         windows_sys::Win32::System::Threading::INFINITE
@@ -690,9 +715,10 @@ pub fn is_console(fd: i32) -> bool {
     isatty(fd)
 }
 
-/// Return the console screen buffer size `(columns, rows)` for a console fd.
+/// Return the visible console window size `(columns, rows)` for a console fd.
 ///
-/// This is Windows' equivalent of `TIOCGWINSZ`. Returns `None` if `fd` is not a console.
+/// This is Windows' equivalent of `TIOCGWINSZ`: the *window* rectangle, not the scrollback buffer
+/// (which is typically far taller). Returns `None` if `fd` is not a console.
 pub fn console_size(fd: i32) -> Option<(u16, u16)> {
     use windows_sys::Win32::System::Console::{
         CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo,
@@ -704,7 +730,13 @@ pub fn console_size(fd: i32) -> Option<(u16, u16)> {
         return None;
     }
     let info = unsafe { info.assume_init() };
-    Some((info.dwSize.X.max(0) as u16, info.dwSize.Y.max(0) as u16))
+    let window = info.srWindow;
+    let width = window.Right.saturating_sub(window.Left) + 1;
+    let height = window.Bottom.saturating_sub(window.Top) + 1;
+    if width <= 0 || height <= 0 {
+        return Some((info.dwSize.X.max(0) as u16, info.dwSize.Y.max(0) as u16));
+    }
+    Some((width as u16, height as u16))
 }
 
 /// Return true if the fd is connected to an anonymous pipe.
@@ -795,8 +827,7 @@ fn read_direct(handle: HANDLE, buf: &mut [u8]) -> Result<usize> {
 ///
 /// Callers that already know data is available (for example after a readability notification)
 /// must not block waiting for more, which a blocking `ReadFile` would do on Windows.
-pub fn read_nonblocking(fd: i32, buf: &mut [u8]) -> Result<usize> {
-    let mut buf = buf;
+pub fn read_nonblocking(fd: i32, mut buf: &mut [u8]) -> Result<usize> {
     if buf.is_empty() {
         return Ok(0);
     }
@@ -842,7 +873,6 @@ pub fn read_nonblocking(fd: i32, buf: &mut [u8]) -> Result<usize> {
 /// Pipe reads never block indefinitely: they poll for at most [`PIPE_POLL_TIMEOUT_MS`] and
 /// return `EWOULDBLOCK` if no data arrived, matching the non-blocking reads POSIX callers expect.
 pub fn read_blocked(fd: i32, buf: &mut [u8]) -> Result<usize> {
-    let mut buf = buf;
     let Some(handle) = handle_for_fd(fd) else {
         return Err(Error::Other);
     };
@@ -1116,7 +1146,7 @@ impl Child {
         if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
             return None;
         }
-        if code == STILL_ACTIVE as u32 {
+        if code == STILL_ACTIVE {
             return None;
         }
         Some(code)
@@ -1276,17 +1306,17 @@ pub fn open_process(pid: u32) -> Result<Child> {
 /// name here. Returns the original path if it already exists or nothing matches.
 pub fn resolve_executable(native: &wstr) -> Option<WString> {
     let exists = |p: &WString| {
-        std::fs::metadata(fish_widestring::wcs2osstring(p))
-            .map(|md| md.is_file())
-            .unwrap_or(false)
+        std::fs::metadata(fish_widestring::wcs2osstring(p)).is_ok_and(|md| md.is_file())
     };
     // `std::env::current_exe` yields a `\\?\`-prefixed (verbatim) UNC path; those cannot be
     // passed to `CreateProcessW` as an image path, so normalize before comparing.
-    let native = ::std::path::Path::new(&fish_widestring::wcs2osstring(&native))
+    let native = ::std::path::Path::new(&fish_widestring::wcs2osstring(native))
         .canonicalize()
         .ok()
-        .map(|p| fish_widestring::osstr2wcstring(p.as_os_str()))
-        .unwrap_or_else(|| native.to_owned());
+        .map_or_else(
+            || native.to_owned(),
+            |p| fish_widestring::osstr2wcstring(p.as_os_str()),
+        );
     let native: &wstr = native.as_ref();
     if exists(&native.to_owned()) {
         return Some(native.to_owned());
@@ -1322,7 +1352,7 @@ fn build_environment_block(env: &[(WString, WString)]) -> Vec<u16> {
     let mut pairs: Vec<&(WString, WString)> = env.iter().collect();
     // The block must be sorted case-insensitively by name; names beginning with `=` sort first.
     pairs.sort_by(|a, b| {
-        let leading = |p: &(WString, WString)| !p.0.chars().next().is_some_and(|c| c == '=');
+        let leading = |p: &(WString, WString)| p.0.chars().next().is_none_or(|c| c != '=');
         leading(a)
             .cmp(&leading(b))
             .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
@@ -1547,12 +1577,8 @@ pub fn spawn(options: SpawnOptions) -> Result<Child> {
             flags,
             env_block
                 .as_ref()
-                .map(|b| b.as_ptr().cast())
-                .unwrap_or(std::ptr::null()),
-            cwd_z
-                .as_ref()
-                .map(|c| c.as_wide_ptr())
-                .unwrap_or(std::ptr::null()),
+                .map_or(std::ptr::null(), |b| b.as_ptr().cast()),
+            cwd_z.as_ref().map_or(std::ptr::null(), |c| c.as_wide_ptr()),
             &startup.StartupInfo,
             &mut info,
         )
@@ -1632,13 +1658,13 @@ pub mod console {
             // never observe the pipe as closed.
             let mut r: HANDLE = std::ptr::null_mut();
             let mut w: HANDLE = std::ptr::null_mut();
-            let mut sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
                     as u32,
                 lpSecurityDescriptor: std::ptr::null_mut(),
                 bInheritHandle: 0,
             };
-            let ok = unsafe { CreatePipe(&mut r, &mut w, &mut sa, 0) };
+            let ok = unsafe { CreatePipe(&mut r, &mut w, &sa, 0) };
             if ok == 0 || r.is_null() || w.is_null() {
                 return Err(Error::last_os_error());
             }
@@ -1729,5 +1755,491 @@ pub mod console {
             )
         };
         if ok == 0 { 0 } else { read as usize }
+    }
+}
+
+/// Console keyboard input, decoded into the byte stream a VT-enabled terminal would send.
+///
+/// fish's line editor is written against a byte stream: it parses UTF-8, escape sequences and
+/// control characters. A Windows console instead delivers `INPUT_RECORD`s, which carry virtual key
+/// codes and zero or more UTF-16 code units. This module turns those records back into bytes, so
+/// the existing decoder in fish works unchanged.
+///
+/// Two paths fill the queue:
+///
+/// * If `ENABLE_VIRTUAL_TERMINAL_INPUT` could be turned on (see [`crate::windows::console_mode`]),
+///   the console itself writes VT sequences to the input buffer and a plain read gets the bytes.
+///   [`pump`] then does nothing but report that it is not needed.
+/// * Otherwise records are read with `ReadConsoleInputW` and encoded here:
+///   [`read_console_records`] / [`encode_key`].
+///
+/// Both paths share the pending-byte queue and the "the console size changed" flag below, so
+/// fish's input loop has a single place to look.
+pub mod console_input {
+    use std::collections::VecDeque;
+    use std::sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Console::{
+        ENHANCED_KEY, FOCUS_EVENT, GetNumberOfConsoleInputEvents, INPUT_RECORD, KEY_EVENT,
+        LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, MENU_EVENT, MOUSE_EVENT, RIGHT_ALT_PRESSED,
+        RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED, WINDOW_BUFFER_SIZE_EVENT,
+    };
+
+    /// The most records [`read_console_records`] will pull in one call.
+    const MAX_RECORDS: usize = 256;
+
+    static PENDING: LazyLock<Mutex<VecDeque<u8>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+    static RESIZED: AtomicBool = AtomicBool::new(false);
+
+    /// Take the oldest byte the console produced, if any.
+    pub fn pop_byte() -> Option<u8> {
+        PENDING.lock().unwrap().pop_front()
+    }
+
+    /// Take the oldest byte without taking the queue's lock for long; same as [`pop_byte`].
+    pub fn take_byte() -> Option<u8> {
+        pop_byte()
+    }
+
+    /// Push bytes onto the front of the queue (for example to re-inject a sniffed sequence).
+    pub fn push_front(bytes: &[u8]) {
+        let mut pending = PENDING.lock().unwrap();
+        for &b in bytes.iter().rev() {
+            pending.push_front(b);
+        }
+    }
+
+    /// How many bytes are waiting to be handed out.
+    pub fn pending_len() -> usize {
+        PENDING.lock().unwrap().len()
+    }
+
+    /// Whether a console WINDOW_BUFFER_SIZE_EVENT arrived since the last check.
+    pub fn take_resize() -> bool {
+        RESIZED.swap(false, Ordering::Relaxed)
+    }
+
+    /// The mapped index of the Unicode character a key record stands for, or 0 for none.
+    ///
+    /// A key with a character is a normal key press: the character covers the virtual key code,
+    /// and combining modifiers into escape sequences would be wrong.
+    fn unicode_char(rec: &KEY_EVENT_RECORD) -> u16 {
+        // SAFETY: `UnicodeChar` and `AsciiChar` are the same two bytes.
+        unsafe { rec.uChar.UnicodeChar }
+    }
+
+    fn control_state(rec: &KEY_EVENT_RECORD) -> KeyModifiers {
+        let st = rec.dwControlKeyState;
+        KeyModifiers {
+            shift: st & SHIFT_PRESSED != 0,
+            alt: st & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0,
+            ctrl: st & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0,
+            enhanced: st & ENHANCED_KEY != 0,
+        }
+    }
+
+    /// The modifier keys, as the console reports them.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct KeyModifiers {
+        pub shift: bool,
+        pub alt: bool,
+        pub ctrl: bool,
+        pub enhanced: bool,
+    }
+
+    /// One console record relevant to fish.
+    pub enum ConsoleRecord {
+        /// Key press or release; `bytes` are what a VT terminal would send for it.
+        Key { bytes: Vec<u8>, is_release: bool },
+        /// The console buffer or window size changed.
+        Resize { columns: u16, rows: u16 },
+    }
+
+    use windows_sys::Win32::System::Console::KEY_EVENT_RECORD;
+
+    /// Read whatever console input records are available, without blocking.
+    ///
+    /// Returns `None` if `handle` is not a console (for example a script fed through a pipe).
+    pub fn read_console_records(handle: HANDLE) -> Option<Vec<ConsoleRecord>> {
+        let mut available = 0u32;
+        // SAFETY: any handle is acceptable; a non-console simply fails.
+        if unsafe { GetNumberOfConsoleInputEvents(handle, &mut available) } == 0 {
+            return None;
+        }
+        let mut buf = [INPUT_RECORD::default(); MAX_RECORDS];
+        let mut read = 0u32;
+        let want = (available as usize).min(buf.len());
+        // SAFETY: `buf` has room for `want` records. A zero-length read is skipped because
+        // `ReadConsoleInputW` blocks when asked for records that are not there.
+        if want > 0
+            && unsafe { ReadConsoleInputW(handle, buf.as_mut_ptr(), want as u32, &mut read) } == 0
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        for rec in &buf[..read as usize] {
+            match rec.EventType as u32 {
+                KEY_EVENT => {
+                    // SAFETY: the union member is valid because EventType says so.
+                    let key = unsafe { rec.Event.KeyEvent };
+                    // A key release only matters for "hold this key" bindings, which fish does
+                    // not implement; skip it, and also skip the auto-release of modifier keys.
+                    if key.bKeyDown == 0 {
+                        continue;
+                    }
+                    if let Some(bytes) = encode_key(&key) {
+                        out.push(ConsoleRecord::Key {
+                            bytes,
+                            is_release: false,
+                        });
+                    }
+                }
+                WINDOW_BUFFER_SIZE_EVENT => {
+                    // SAFETY: as above.
+                    let size = unsafe { rec.Event.WindowBufferSizeEvent };
+                    out.push(ConsoleRecord::Resize {
+                        columns: size.dwSize.X.max(0) as u16,
+                        rows: size.dwSize.Y.max(0) as u16,
+                    });
+                }
+                // Mouse, menu and focus events have no meaning for fish's line editor.
+                MOUSE_EVENT | MENU_EVENT | FOCUS_EVENT => {}
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Encode one key press as the bytes a VT terminal would send for the same key.
+    ///
+    /// Returns `None` for keys fish never sees (modifier keys on their own, keys with no
+    /// printable or functional meaning such as Caps Lock).
+    pub fn encode_key(rec: &KEY_EVENT_RECORD) -> Option<Vec<u8>> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DELETE, VK_DOWN, VK_END, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
+            VK_RIGHT, VK_UP,
+        };
+
+        let vk = rec.wVirtualKeyCode;
+        let mods = control_state(rec);
+        let repeat = rec.wRepeatCount.max(1) as usize;
+        let unicode = unicode_char(rec);
+
+        // Modifier keys alone produce no output.
+        const MODIFIER_KEYS: &[u16] = &[
+            // VK_SHIFT, VK_CONTROL, VK_MENU (Alt), VK_LWIN, VK_RWIN, VK_CAPITAL …
+            0x10, 0x11, 0x12, 0x5B, 0x5C, 0x14, 0x90, 0x91,
+        ];
+        if MODIFIER_KEYS.contains(&vk) {
+            return None;
+        }
+
+        let mut bytes = match vk {
+            VK_UP => Some((b'A', 0u8)),
+            VK_DOWN => Some((b'B', 0u8)),
+            VK_RIGHT => Some((b'C', 0u8)),
+            VK_LEFT => Some((b'D', 0u8)),
+            VK_END => Some((b'F', 0u8)),
+            VK_HOME => Some((b'H', 0u8)),
+            VK_INSERT => Some((b'2', 2u8)),
+            VK_DELETE => Some((b'3', 3u8)),
+            VK_PRIOR => Some((b'5', 5u8)),
+            VK_NEXT => Some((b'6', 6u8)),
+            _ => None,
+        }
+        .map(|(letter, tilde)| {
+            if tilde == 0 {
+                csi_key(mods, letter)
+            } else {
+                csi_number_key(mods, tilde)
+            }
+        });
+
+        if bytes.is_none() {
+            // Function keys: F1-F4 are SS3 P..S or CSI 1;<mod>P.., F5-F12 are the numbered forms.
+            let fkey = match vk {
+                v if v == VK_F1 => Some((b'P', None)),
+                v if v == VK_F1 + 1 => Some((b'Q', None)),
+                v if v == VK_F1 + 2 => Some((b'R', None)),
+                v if v == VK_F1 + 3 => Some((b'S', None)),
+                v if v == VK_F1 + 4 => Some((b'A', Some(15u8))),
+                v if v == VK_F1 + 5 => Some((b'B', Some(17u8))),
+                v if v == VK_F1 + 6 => Some((b'C', Some(18u8))),
+                v if v == VK_F1 + 7 => Some((b'D', Some(19u8))),
+                v if v == VK_F1 + 8 => Some((b'E', Some(20u8))),
+                v if v == VK_F1 + 9 => Some((b'F', Some(21u8))),
+                v if v == VK_F1 + 10 => Some((b'G', Some(23u8))),
+                v if v == VK_F1 + 11 => Some((b'H', Some(24u8))),
+                _ => None,
+            };
+            bytes = fkey.map(|(letter, number)| match number {
+                None => ss3_key(mods, letter),
+                Some(n) => csi_number_key(mods, n),
+            });
+        }
+
+        if bytes.is_none() {
+            bytes = plain_key(vk, mods, unicode);
+        }
+
+        // Auto-repeat: the console reports the repeat count instead of separate presses.
+        let mut bytes = bytes?;
+        if repeat > 1 {
+            // A multi-byte sequence must stay intact per press.
+            let unit = bytes.clone();
+            bytes.reserve(unit.len() * (repeat - 1));
+            for _ in 1..repeat {
+                bytes.extend_from_slice(&unit);
+            }
+        }
+        Some(bytes)
+    }
+
+    /// `ESC [ <1 + modifiers> ; ...` modifier parameter; 0 means "omit the parameter".
+    fn modifier_param(mods: KeyModifiers) -> u8 {
+        // xterm-style: 1 + shift*1 + alt*2 + ctrl*4.
+        let mut n = 1;
+        if mods.shift {
+            n += 1;
+        }
+        if mods.alt {
+            n += 2;
+        }
+        if mods.ctrl {
+            n += 4;
+        }
+        if n == 1 { 0 } else { n }
+    }
+
+    /// An arrow/home/end style key: `ESC [ A`, or `ESC [ 1;<m> A` with modifiers.
+    fn csi_key(mods: KeyModifiers, letter: u8) -> Vec<u8> {
+        let m = modifier_param(mods);
+        if m == 0 {
+            vec![0x1b, b'[', letter]
+        } else {
+            vec![0x1b, b'[', b'1', b';', b'0' + m, letter]
+        }
+    }
+
+    /// An `ESC [ <n> ~` key (Insert, Delete, PgUp, PgDn, F5-F12), optionally with modifiers.
+    fn csi_number_key(mods: KeyModifiers, number: u8) -> Vec<u8> {
+        let m = modifier_param(mods);
+        let mut out = vec![0x1b, b'['];
+        if number >= 10 {
+            out.push(b'0' + number / 10);
+        }
+        out.push(b'0' + number % 10);
+        if m != 0 {
+            out.push(b';');
+            out.push(b'0' + m);
+        }
+        out.push(b'~');
+        out
+    }
+
+    /// An F1-F4 style key: `ESC O P`, or `ESC [ 1;<m> P` with modifiers.
+    fn ss3_key(mods: KeyModifiers, letter: u8) -> Vec<u8> {
+        let m = modifier_param(mods);
+        if m == 0 {
+            vec![0x1b, b'O', letter]
+        } else {
+            vec![0x1b, b'[', b'1', b';', b'0' + m, letter]
+        }
+    }
+
+    /// Keys that carry a character: printable input, Enter, Tab, Backspace, Esc, Ctrl-letters.
+    fn plain_key(vk: u16, mods: KeyModifiers, unicode: u16) -> Option<Vec<u8>> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB,
+        };
+
+        // Ctrl+Space sends NUL, like a VT terminal.
+        if mods.ctrl && unicode == u32::from(b' ') as u16 {
+            return Some(vec![0]);
+        }
+
+        let ch: Option<char> = match vk {
+            VK_RETURN => Some('\r'),
+            VK_TAB => Some('\t'),
+            VK_BACK => Some('\x7f'),
+            VK_ESCAPE => Some('\x1b'),
+            _ if unicode != 0 => char::from_u32(u32::from(unicode)),
+            _ => None,
+        };
+        let mut ch = ch?;
+
+        // A VT terminal's Ctrl+letter is the control character; the console gives both the Ctrl
+        // state and the letter, so turn one into the other.
+        if mods.ctrl && ch.is_ascii() && !ch.is_ascii_control() {
+            let letter = ch.to_ascii_lowercase();
+            if letter.is_ascii_alphabetic()
+                || letter == '@'
+                || letter == '['
+                || letter == '\\'
+                || letter == ']'
+            {
+                ch = char::from_u32(u32::from(letter) & 0x1f).unwrap_or(ch);
+                // With Alt held, the control character goes after the ESC prefix, which is what xterm
+                // does for M-^A.
+                return Some(alt_prefix(mods, ch.encode_utf8(&mut [0u8; 4]).as_bytes()));
+            }
+        }
+
+        let mut tmp = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+        Some(alt_prefix(mods, encoded))
+    }
+
+    /// Prefix the bytes with ESC when Alt was held (the "Meta" convention).
+    fn alt_prefix(mods: KeyModifiers, bytes: &[u8]) -> Vec<u8> {
+        if !mods.alt {
+            return bytes.to_vec();
+        }
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        out.push(0x1b);
+        out.extend_from_slice(bytes);
+        out
+    }
+    /// Whether `fd` is a real console whose key records fish decodes itself.
+    ///
+    /// Returns `Some(true)` if the console delivers VT input itself (the decoder then just reads
+    /// bytes), `Some(false)` if fish must encode `INPUT_RECORD`s, and `None` if `fd` is not a
+    /// console at all (a script on a pipe, a redirected file).
+    pub fn console_input_available(fd: i32) -> Option<bool> {
+        let handle = super::handle_for_fd(fd)?;
+        let mut mode = 0u32;
+        // SAFETY: any handle is accepted.
+        if unsafe { windows_sys::Win32::System::Console::GetConsoleMode(handle, &mut mode) } == 0 {
+            return None;
+        }
+        Some(mode & windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_INPUT != 0)
+    }
+
+    /// Whether the console has input fish has not consumed yet.
+    ///
+    /// A console handle is always "signalled" to `WaitForSingleObject`, so readability must be
+    /// decided from the input queue instead.
+    pub fn has_pending(fd: i32) -> bool {
+        if pending_len() > 0 || RESIZED.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some(handle) = super::handle_for_fd(fd) else {
+            return false;
+        };
+        let mut available = 0u32;
+        // SAFETY: any handle is accepted; a non-console simply fails.
+        let ok = unsafe {
+            windows_sys::Win32::System::Console::GetNumberOfConsoleInputEvents(
+                handle,
+                &mut available,
+            )
+        };
+        ok != 0 && available > 0
+    }
+
+    /// What one [`pump`] call did.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Pump {
+        /// Bytes were queued; the caller should hand them out.
+        Bytes,
+        /// The console had nothing new (or only irrelevant events).
+        Nothing,
+        /// The console input handle was closed; the input stream is over.
+        Closed,
+        /// `fd` is not a console. The caller should read bytes itself.
+        NotConsole,
+    }
+
+    /// Move pending console input into the byte queue.
+    ///
+    /// * With VT input enabled, the console has already encoded the keys and this reads the bytes.
+    /// * Otherwise records are read and encoded here (see [`read_console_records`] /
+    ///   [`encode_key`]); a window-size change only sets the resize flag.
+    ///
+    /// Never blocks: it only reads what the console says is already there.
+    pub fn pump(fd: i32) -> Pump {
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+
+        let Some(handle) = super::handle_for_fd(fd) else {
+            return Pump::NotConsole;
+        };
+        let vt_input = match console_input_available(fd) {
+            Some(vt) => vt,
+            None => return Pump::NotConsole,
+        };
+        let before = pending_len();
+        if vt_input {
+            // The console encodes the keys for us: drain the input buffer into the queue. Only
+            // read when records are pending — `ReadFile` on a console blocks until there is one.
+            let mut available = 0u32;
+            // SAFETY: any handle is accepted; a non-console simply fails.
+            if unsafe {
+                windows_sys::Win32::System::Console::GetNumberOfConsoleInputEvents(
+                    handle,
+                    &mut available,
+                )
+            } == 0
+                || available == 0
+            {
+                return Pump::Nothing;
+            }
+            let mut buf = [0u8; 512];
+            loop {
+                let mut read = 0u32;
+                // SAFETY: a console handle; the buffer is valid for its length.
+                let ok = unsafe {
+                    windows_sys::Win32::Storage::FileSystem::ReadFile(
+                        handle,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    if pending_len() > before {
+                        return Pump::Bytes;
+                    }
+                    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                    return if code == ERROR_BROKEN_PIPE {
+                        Pump::Closed
+                    } else {
+                        Pump::Nothing
+                    };
+                }
+                if read == 0 {
+                    break;
+                }
+                PENDING.lock().unwrap().extend(&buf[..read as usize]);
+                if (read as usize) < buf.len() {
+                    break;
+                }
+            }
+        } else {
+            let Some(records) = read_console_records(handle) else {
+                return Pump::NotConsole;
+            };
+            for record in records {
+                match record {
+                    ConsoleRecord::Key { bytes, .. } => {
+                        PENDING.lock().unwrap().extend(bytes);
+                    }
+                    ConsoleRecord::Resize { .. } => {
+                        // The reader rescans the console size itself; only the fact of the change
+                        // matters.
+                        RESIZED.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if pending_len() > before {
+            Pump::Bytes
+        } else {
+            Pump::Nothing
+        }
     }
 }

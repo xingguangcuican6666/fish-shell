@@ -31,15 +31,15 @@ use fish_common::{
 use fish_feature_flags::{FeatureFlag, feature_test};
 use fish_util::wcsfilecmp_glob;
 use fish_wcstringutil::{join_strings, trim};
+#[cfg(unix)]
+use fish_widestring::osstr2wcstring;
 use fish_widestring::{
     ANY_CHAR, ANY_STRING, ANY_STRING_RECURSIVE, BRACE_BEGIN, BRACE_END, BRACE_SEP, BRACE_SPACE,
     HOME_DIRECTORY, INTERNAL_SEPARATOR, PROCESS_EXPAND_SELF, SLICE_BEGIN, SLICE_END,
     VARIABLE_EXPAND, VARIABLE_EXPAND_EMPTY, VARIABLE_EXPAND_SINGLE,
 };
 #[cfg(unix)]
-use fish_widestring::osstr2wcstring;
-#[cfg(unix)]
-use nix::{unistd::getpid, unistd::User};
+use nix::{unistd::User, unistd::getpid};
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum CmdsubstMode {

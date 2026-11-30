@@ -1,12 +1,16 @@
-use crate::prelude::*;
 #[cfg(unix)]
 use crate::flog::flog;
+use crate::prelude::*;
 #[cfg(unix)]
 use crate::{signal::signal_check_cancel, wutil::perror_nix};
 #[cfg(unix)]
 use cfg_if::cfg_if;
 #[cfg(windows)]
 use fish_sys::fd::{AsRawFd, FromRawFd, IntoRawFd};
+#[cfg(windows)]
+pub use fish_sys::fd::{BorrowedFd, OwnedFd, RawFd};
+#[cfg(windows)]
+use fish_sys::{Mode, OFlag};
 #[cfg(unix)]
 use fish_util::perror;
 #[cfg(unix)]
@@ -17,16 +21,12 @@ use libc::{F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_NONBLOCK, c_int};
 use nix::errno::Errno;
 #[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag};
-#[cfg(windows)]
-use fish_sys::{Mode, OFlag};
+#[cfg(unix)]
+use std::ffi::CStr;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 #[cfg(unix)]
 pub use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
-#[cfg(windows)]
-pub use fish_sys::fd::{BorrowedFd, OwnedFd, RawFd};
-#[cfg(unix)]
-use std::ffi::CStr;
 use std::{
     fs::File,
     io,

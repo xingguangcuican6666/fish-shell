@@ -5,6 +5,13 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Console::{
+    ENABLE_EXTENDED_FLAGS, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+    GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+};
+
 /// CPU time consumed by a process and all of its children that have exited.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuTimes {
@@ -67,14 +74,8 @@ pub fn locale_string(lc_type: u32) -> Option<String> {
     let name: Vec<u16> = "!x-sys-default-locale\0".encode_utf16().collect();
     let mut buf = [0u16; 16];
     // The function takes its length in TCHARs and writes a terminating NUL on success.
-    let len = unsafe {
-        GetLocaleInfoEx(
-            name.as_ptr(),
-            lc_type,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-        )
-    };
+    let len =
+        unsafe { GetLocaleInfoEx(name.as_ptr(), lc_type, buf.as_mut_ptr(), buf.len() as i32) };
     if len <= 0 {
         return None;
     }
@@ -200,7 +201,9 @@ pub fn strftime_local(format: &str, time: SystemTime) -> Option<String> {
         match part {
             Part::Literal(s) => out.push_str(&s),
             Part::Text(s) => out.push_str(s),
-            Part::Numbers(width, value) => out.push_str(&format!("{value:0width$}", width = width as usize)),
+            Part::Numbers(width, value) => {
+                out.push_str(&format!("{value:0width$}", width = width as usize))
+            }
             Part::SpacePadded(width, value) => {
                 out.push_str(&format!("{value:width$}", width = width as usize))
             }
@@ -289,4 +292,156 @@ pub fn volume_is_remote(path: &fish_widestring::wstr) -> Option<bool> {
         return None;
     }
     Some(fs_flags & FILE_REMOTE_DEVICE != 0)
+}
+
+/// A snapshot of the console input and output modes.
+///
+/// On Windows "raw mode" is expressed through two independent `SetConsoleMode` flags:
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` makes the console hand us VT escape sequences instead of
+/// cooked key events, and `ENABLE_VIRTUAL_TERMINAL_PROCESSING` makes it interpret the escape
+/// sequences fish writes. Both are restored verbatim when fish gives the console back.
+#[derive(Clone, Copy, Debug)]
+pub struct RawConsoleMode {
+    input: Option<u32>,
+    output: Option<u32>,
+}
+
+impl RawConsoleMode {
+    /// Bytes that make a fresh `windows_sys` console struct value.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            input: None,
+            output: None,
+        }
+    }
+}
+
+fn console_mode(handle: HANDLE) -> Option<u32> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut mode = 0u32;
+    let ok = unsafe { GetConsoleMode(handle, &mut mode) };
+    (ok != 0).then_some(mode)
+}
+
+fn set_console_mode(handle: HANDLE, mode: u32) -> bool {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    unsafe { SetConsoleMode(handle, mode) != 0 }
+}
+
+fn stdout_handle() -> HANDLE {
+    unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
+}
+
+fn stdin_handle() -> HANDLE {
+    unsafe { GetStdHandle(STD_INPUT_HANDLE) }
+}
+
+/// Read the current input/output console modes in one go.
+pub fn snapshot_console_mode() -> RawConsoleMode {
+    RawConsoleMode {
+        input: console_mode(stdin_handle()),
+        output: console_mode(stdout_handle()),
+    }
+}
+
+/// Return the raw input/output mode values, for logging or tests.
+pub fn console_modes(snapshot: RawConsoleMode) -> (Option<u32>, Option<u32>) {
+    (snapshot.input, snapshot.output)
+}
+
+/// Make the console usable by fish's line editor: VT input sequences, VT output processing, no
+/// quick-edit, no `PROCESSED_INPUT` (so ^C arrives as a byte, not as a console event).
+///
+/// `spanning_rows` keeps a line at the very bottom of the buffer visible: reserve one blank row
+/// after the cursor the first time the console gives us spanning output, like a "scrolloff".
+pub fn set_raw_console_mode(spanning_rows: bool) {
+    let input = stdin_handle();
+    if let Some(mode) = console_mode(input) {
+        let cooked_off = mode & !(ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE);
+        // Prefer VT input: the console then encodes keys into the escape sequences fish's decoder
+        // already understands. Older consoles reject the flag, so retry without it; fish then
+        // encodes `INPUT_RECORD`s itself (see `fish_sys::console_input`).
+        let vt_mode = cooked_off | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_EXTENDED_FLAGS;
+        if !set_console_mode(input, vt_mode) {
+            let fallback = cooked_off | ENABLE_EXTENDED_FLAGS;
+            if !set_console_mode(input, fallback) {
+                flog_console("SetConsoleMode(input)");
+            }
+        }
+    }
+    // The output handle is not necessarily the console fish draws on (it may be a ConPTY pipe),
+    // but turning on VT processing is harmless for pipes.
+    let output = stdout_handle();
+    if let Some(mode) = console_mode(output) {
+        let mode = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if !set_console_mode(output, mode) {
+            flog_console("SetConsoleMode(output)");
+        }
+    }
+    if spanning_rows {
+        reserve_scrolloff_row();
+    }
+}
+
+/// Give the console back its normal ("cooked") input handling, keeping VT output processing.
+///
+/// This is what `term_donate` means on Windows: while a command runs, typed input should be line
+/// buffered and echoed by the console, and Ctrl-C should reach the process group as a console
+/// control event rather than as a byte fish is waiting to read.
+pub fn set_cooked_console_input() {
+    let input = stdin_handle();
+    if let Some(mode) = console_mode(input) {
+        let mode = (mode | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS)
+            & !ENABLE_VIRTUAL_TERMINAL_INPUT;
+        if !set_console_mode(input, mode) {
+            flog_console("SetConsoleMode(input, cooked)");
+        }
+    }
+}
+
+/// Give the console back the modes fish found on startup.
+///
+/// Returns false if either `SetConsoleMode` failed (for example because the console went away).
+pub fn restore_console_mode(snapshot: RawConsoleMode) -> bool {
+    let mut ok = true;
+    if let Some(mode) = snapshot.input {
+        ok &= set_console_mode(stdin_handle(), mode);
+    }
+    if let Some(mode) = snapshot.output {
+        ok &= set_console_mode(stdout_handle(), mode);
+    }
+    ok
+}
+
+/// Make sure there is one blank row after the cursor, so a line written at the bottom of the
+/// screen does not push the prompt out of view before the console scrolls.
+///
+/// ConPTY-backed consoles (Windows Terminal) synthesize the scroll, so this only ever adds a blank
+/// row at worst. Failures are ignored.
+fn reserve_scrolloff_row() {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo,
+    };
+    let output = stdout_handle();
+    let mut info = std::mem::MaybeUninit::<CONSOLE_SCREEN_BUFFER_INFO>::uninit();
+    if unsafe { GetConsoleScreenBufferInfo(output, info.as_mut_ptr()) } == 0 {
+        return;
+    }
+    let info = unsafe { info.assume_init() };
+    // `dwCursorPosition` is the current cursor position; the last visible row is the bottom of
+    // the window. If the cursor is already on it, scroll one row.
+    let last_row = info.srWindow.Bottom;
+    if info.dwCursorPosition.Y + 1 < last_row {
+        return;
+    }
+    let _ = fish_sys::write_loop(1, b"\n");
+}
+
+fn flog_console(what: &str) {
+    crate::flogf!(error, "%s failed; the console may misbehave", what);
 }

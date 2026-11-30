@@ -3,9 +3,7 @@ use nix::sys::termios::SpecialCharacterIndices;
 
 #[cfg(not(windows))]
 use crate::reader::get_terminal_mode_on_startup;
-use crate::{
-    flog::FloggableDebug, localizable_string, wgettext_fmt, wutil::fish_wcstoul,
-};
+use crate::{flog::FloggableDebug, localizable_string, wgettext_fmt, wutil::fish_wcstoul};
 use fish_common::{EscapeFlags, EscapeStringStyle, escape_string};
 use fish_fallback::fish_wcwidth;
 use fish_feature_flags::{FeatureFlag, feature_test};

@@ -172,9 +172,7 @@ unsafe fn read_locale() -> Option<Locale> {
 
 #[cfg(windows)]
 unsafe fn read_locale() -> Option<Locale> {
-    use windows_sys::Win32::Globalization::{
-        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_STHOUSAND,
-    };
+    use windows_sys::Win32::Globalization::{LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_STHOUSAND};
 
     // Windows reports the numeric locale through GetLocaleInfoEx(); there is no localeconv().
     let decimal_point = crate::win32::locale_string(LOCALE_SDECIMAL)

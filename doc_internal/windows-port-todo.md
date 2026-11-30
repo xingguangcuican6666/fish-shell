@@ -2,6 +2,26 @@
 
 分支 `windows-p0-tier1`。按优先级排列；已完成项列在末尾便于对照。
 
+## 已完成（2026-12-01，晚）
+
+- **`crates/fish-sys/src/windows.rs`：Win32 句柄是裸指针**，几乎每个函数都把它转交给
+  `unsafe` 的 Win32 调用，clippy 的 `not_unsafe_ptr_arg_deref` 对整模块太吵且不增加安全性
+  （句柄只来自 fish 自己的 fd 表或 `GetStdHandle`），故模块级 `#![allow]`。
+- **P2 交互输入落地**：`fish_sys::windows::console_input`（VT 输入优先、`INPUT_RECORD` 回落 +
+  `encode_key`）、`win32` 的 `RawConsoleMode` / `set_cooked_console_input`、reader 的
+  raw↔cooked 切换与 `term_restore_modes`、尺寸事件经 `Interrupted` + termsize 失效、
+  `wait_readable` 轮询控制台待读记录。细节见 `windows-port.md` §5。
+- **内建退出码不再截断到 255**：`builtin_run` 末尾的 `if code > 255 { code = 255 }` 只在
+  POSIX 上保留；Windows 的 32 位退出码原样进 `ProcStatus::raw_exit`。此前 `exit 300` 在
+  `fish -c` 内被报成 255。
+- **`command <builtin>` 落地时引入的 Linux 回归**：`#[cfg(windows)]` 误包住了整个 `if` 分支，
+  非 Windows 上连「命令未找到」的处理一起被编译掉了（`handle_command_not_found` 变成死代码）。
+  改为 `let builtin_fallback = { cfg(...) }` + 统一分支。
+- **`source` 无 stdin 的报错文本回退**：移植时把 `err_str!(Error::STDIN_CLOSED)` 写成了字面量
+  `"Standard input is closed"`，与 `tests/checks/source.fish` 期望的 `stdin is closed` 不符。
+- `tests/windows/smoke.fish` 的 32 位退出码用例改用 `SystemRoot` 作为 Windows 判定（fish 变量
+  区分大小写，`SYSTEMROOT` 查不到），并新增函数内 `return 300` 的用例；Wine 下全部通过。
+
 ## 已完成（2026-12-01）
 
 - **从管道读脚本**（`printf 'echo hi\n' | fish`）：继承来的 stdin 管道可能只开写权限，
@@ -22,22 +42,47 @@
   于是唤醒管道被排空后线程持锁卡住，下一次 `FdMonitor::add` 永不返回。
   症状：同一命令行里第二个命令替换挂死（`echo (echo a) (echo b)`），启动时内嵌 `share/config.fish`
   的 `status get-file ... | source` 同样触发。改用 `read_nonblocking` 后修复。
-- Windows 冒烟脚本 `tests/windows/smoke.fish`：只用内建，Linux 与 Wine 下均 16/16 通过；
-  CI 的 Smoke test 步骤直接跑它。
+- Windows 冒烟脚本 `tests/windows/smoke.fish`：只用内建；临时文件落在 `%TEMP%`，不污染检出目录；
+  CI 的 Smoke test 步骤直接跑它（当前 19 项，Wine 下全部通过）。
 
-## P2 交互（需要真机验证）
+## P2 交互
 
-- [ ] raw 输入 / VT 序列、窗口尺寸变化（`console_size` 已有，尺寸变更事件未接）。
-- [ ] 行编辑、补全、高亮在 conhost / Windows Terminal 下的回归。
-- [ ] **Ctrl-C 实机验收**：控制台事件已接线（见下），但 Wine 无法投递控制台事件
+- [x] raw 输入：`Termios` = `win32::RawConsoleMode`，`set_shell_modes` 开 VT 输入、关
+      `PROCESSED_INPUT`/`QUICK_EDIT_MODE`；启动时快照模式、退出时原样还原；命令运行期间
+      `set_cooked_console_input()` 交出控制台（`term_donate` 的等价物）。
+- [x] VT 输入 + `INPUT_RECORD` 回落：`ENABLE_VIRTUAL_TERMINAL_INPUT` 被拒时用
+      `ReadConsoleInputW` + `encode_key()`（方向键/功能键/修饰键参数 xterm 编码）。控制台上的
+      `ReadFile` 会阻塞，必须先 `GetNumberOfConsoleInputEvents` 探条数。
+- [x] 窗口尺寸变化：`WINDOW_BUFFER_SIZE_EVENT` 置标志 → `next_input_event` 返回 `Interrupted`
+      → termsize 失效重扫；`console_size` 返回窗口矩形。
+- [x] `wait_readable`：控制台改为轮询 `console_input::has_pending()`，不再恒返回可读。
+- [ ] **行编辑、补全、高亮在 conhost / Windows Terminal 下的回归**（需真机）。
+- [ ] **Ctrl-C 实机验收**：控制台事件已接线，但 Wine 无法投递控制台事件
       （`GenerateConsoleCtrlEvent` 返回 error 12，`wineconsole --backend=curses` 退出码 2），
       必须在真机的 conhost / Windows Terminal 里运行 `ping.exe -n 20 127.0.0.1` 时按 Ctrl-C，
       确认作业被中止、fish 继续接受输入。
-- [ ] 交互式作业控制（真正的 `bg`/`fg` 挂起恢复），目前 `bg` 在非交互下按 upstream 报错。
-- [ ] 交互式作业控制的基础件已完成：`JobGroup::native_job()` 持有作业对象，外部进程经
-      `STARTUPINFOEX` 加入、SIGKILL 走 `TerminateJobObject`；剩下的是「挂起/恢复」本身——
-      Windows 没有 SIGTSTP，需要按 Job Object 内的进程集合逐个挂起线程（或改用 Job 的
-      活动进程查询）再恢复，属于 P4 的收尾项。
+- [ ] 交互式输入在 Wine 下**不可验证**：`wineconsole` 的 pty 后端不为键入生成 `KEY_EVENT`、
+      也不回显；`ReadConsoleInputW` 无记录时永久阻塞（独立探针程序复现，与 fish 无关）。
+- [x] 交互式作业控制按 Windows 语义收口（2026-12-01 决定）：Windows 没有 SIGTSTP，控制台程序也无法像
+      POSIX 那样挂起——`Ctrl-Z` 在 fish 里本来就绑成 `undo`，不是挂起；而 Windows 子进程始终共享 fish 的
+      控制台句柄，不存在「脱离前台」的状态。因此**不实现挂起/恢复**：`bg` 因为找不到 `is_stopped()` 的作业
+      而按 upstream 报「not under job control」，`fg` 退化为「等待选中的后台作业结束并报告状态」。
+      若日后需要真挂起，可用 `NtSuspendProcess`/`NtResumeProcess`（未导出，需 `GetProcAddress`）。
+
+## P3 终端探测 / 分页器
+
+- [x] 启动时的终端能力探测（kitty keyboard、XTGETTCAP、背景色、DA1）在 Windows 上整体跳过：
+      `querying_allowed()` 直接返回 false。控制台答不上来会让 fish 每次启动空等
+      `LONG_READ_TIMEOUT` 秒；`win_tty.rs` 里的协议开关本来就是 no-op。
+- [ ] 分页器（`fish_pager`）在 conhost 下的渲染与按键（需真机）。
+- [ ] `fish_config`（浏览器打开、`share/` 资源定位）。
+
+## P5 打包
+
+- [x] `.github/workflows/windows-build.yml`：tag push 与手动 `workflow_dispatch`（可指定已有 tag）
+      触发，`windows-latest` + msvc 构建 release，跑 smoke 脚本，打包 `fish-<版本>-windows-x86_64.zip`
+      （`fish.exe` + `share/`），上传 artifact 并在 tag 构建时附加到该 tag 的 release；普通 push 不触发。
+- [ ] 真机跑一遍 zip 解压后的 `fish.exe`（`share/` 相对定位、历史/通用变量目录）。
 
 ## 杂项平台化
 
@@ -47,8 +92,10 @@
 - [x] `src/locale.rs`：`GetLocaleInfoEx` 填小数分隔符、千分位与分组。
 - [x] `src/history/history.rs`：时间戳格式化（`crate::win32::strftime_local`）。
 - [x] `src/path.rs`：目录「远程/网络」判定（`GetDriveTypeW`/`GetVolumeInformationW`）。
-- [ ] 其余 `std::fs` 调用点排查：凡是用 `PathBuf`/`std::fs` 直接吃 `wstr` 路径的地方，
-      都必须先 `fish_sys::path::to_native`（已修 `path.rs` 建目录、`fs.rs` rename/tempfile）。
+- [x] `std::fs` 调用点排查（2026-12-01）：生产路径上所有直接吃路径的都已在入口 `to_native`
+      （`wstat`/`lwstat`/`LockedFile`/`wopen_cloexec`/`fs::rename`/`file_id_for_path_narrow`/`cd` 的
+      `try_chdir`/`reader_run_command` 的脚本打开）；其余 60 余处命中全在 `#[cfg(test)]` 里，
+      用的是相对路径。新增 `std::fs` 调用时仍需先过 `to_native`。
 - [ ] `set -eU`（擦除）后首次保存：Wine 下偶发 `ReplaceFile` 的 `ERROR_ACCESS_DENIED`
       （`fixme:NtSetInformationFile unsupported flags: 0x3`），真机需复核。
 

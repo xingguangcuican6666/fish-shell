@@ -70,7 +70,7 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 | shebang 文本 | 解析 shebang 后用解释器启动；无 shebang 的可执行文本按现状处理 |
 | 退出状态 | 32 位原始退出码（`ProcStatus` 的 Windows 专用 `raw_exit` 字段），`$status` 保留完整值 |
 | 进程组 | 每个 job 对应一个 Windows **Job Object**（`JobGroup::native_job`），子进程以挂起态创建、加入作业后才 `ResumeThread`；SIGKILL 路径调用 `TerminateJobObject` 整组终止 |
-| 作业控制 | `jobs`/`fg`/`disown`/`wait` 已可用；没有 tty 前台的严格语义，交互式 `bg` 暂不支持 |
+| 作业控制 | `jobs`/`fg`/`disown`/`wait` 已可用；没有 tty 前台与挂起语义，`bg` 对已挂起作业报错（与 upstream 一致），`fg` 为「等待并报告状态」 |
 | ulimit 等 Unix 专属内建 | `ulimit -n` 走 `_setmaxstdio`；其余降级为 no-op 或固定值 |
 
 **已落地（分支 `windows-p0-tier1`）**：
@@ -97,8 +97,31 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 - 回调 `console_bridge` 运行在系统线程，只允许做：置 `CANCELLATION_SIGNAL = SIGINT` / `CANCEL_PENDING = true`，再 `WriteFile` 1 字节到唤醒管道。
   **禁止在回调里 `topic_monitor::post()`**——Windows 的 Pipes 信号量按阻塞写实现，管道满会永久挂住 handler 线程。
 - 主线程 `signal_dispatch_pending()` 排空唤醒管道后投递 `Topic::SigHupIntTerm`；调用点：`SigChecker::check/wait`、子进程回收循环、`FdReadableSet::check_readable`（Windows 无 `poll()`，读等待按 ≤50ms 切片轮询）。
+  若尚无 principal（`fish_key_reader` 这类不走 `topic_monitor::init` 的程序），用 `try_principal()` 跳过投递，只保留 `CANCELLATION_SIGNAL`。
 - 子进程以完整进程组共享控制台，Ctrl-C 会广播给组内所有进程，因此**不需要** `CREATE_NEW_PROCESS_GROUP`。
 - 真机验收待做：Wine 的 `GenerateConsoleCtrlEvent` 返回 error 12，`wineconsole --backend=curses` 退出码 2，无法在 Wine 中验证 Ctrl-C。
+
+**输入（P2，已落地，待真机回归）**：两条路径，运行时按控制台是否接受 VT 输入自动选择。
+
+1. *VT 输入*（首选）：`ENABLE_VIRTUAL_TERMINAL_INPUT` 让控制台把按键编码成 VT 序列，直接进 `decode.rs`。
+   `console_input::pump()` 用 `GetNumberOfConsoleInputEvents` 探到有数据才 `ReadFile`——**控制台上的 `ReadFile` 没数据会阻塞**，不能先读后判。
+2. *`INPUT_RECORD` 回落*（老控制台拒绝 VT 标志时）：`ReadConsoleInputW` 只读条数已知的记录，
+   `encode_key()` 把 `KEY_EVENT_RECORD` 翻译成 xterm 序列：方向键 `CSI A–D`、Home/End `CSI H/F`、
+   Insert/Delete/PgUp/PgDn `CSI 2~/3~/5~/6~`、F1–F4 `SS3 P–S`、F5–F12 `CSI 15~..24~`，
+   修饰键参数 `1 + shift + alt*2 + ctrl*4`；Alt 按 meta 加 `ESC` 前缀，Ctrl+字母出控制字符，Enter → `\r`，Back → `0x7f`。
+   按键松开（`bKeyDown == 0`）与纯修饰键记录直接丢弃，`wRepeatCount` 展开成重复字节。
+
+- **raw/cooked 切换**：Windows 上 `Termios` 就是 `win32::RawConsoleMode`（输入/输出两组 `SetConsoleMode` 值）。
+  `set_shell_modes` → `ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_EXTENDED_FLAGS`，关 `PROCESSED_INPUT`/`QUICK_EDIT_MODE`；
+  执行命令前 `set_cooked_console_input()`（对应 `term_donate`）让控制台回到行缓冲+回显，Ctrl-C 走控制台事件。
+  `reader_init` 在交互会话 + `isatty(0)` 时快照模式，退出时 `restore_console_mode` 原样还原。
+- **尺寸变化**：没有 `SIGWINCH`。`WINDOW_BUFFER_SIZE_EVENT` 置全局 `RESIZED` 标志，`next_input_event`
+  返回 `InputEventTrigger::Interrupted`，`select_interrupted` 顺手让 termsize 失效，`reader_update_termsize` 重新扫描。
+  `console_size` 返回**窗口矩形**（`srWindow`）而不是缓冲区大小。
+- **`wait_readable`**：控制台句柄不再视为恒可读，改为轮询 `console_input::has_pending()`（队列非空/尺寸标志/记录数 > 0）；
+  非控制台的普通 fd（管道、文件）照旧走 `WaitForMultipleObjects`。
+- **已知限制（Wine）**：`wineconsole` 的 pty 后端不为键入生成 `KEY_EVENT`，也不回显，`ReadConsoleInputW` 无记录时永久阻塞——
+  交互输入无法在 Wine 下回归，只能用 `tests/windows/smoke.fish` 覆盖非交互路径。这一点已在独立探针程序上复现，与 fish 无关。
 
 ## 6. 文件与元数据
 
@@ -122,9 +145,9 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 | --- | --- | --- |
 | P0 ✅ | `fish-sys` 骨架 + PATH/HOME 虚拟化 + 公共 crate 可编译 | `cargo check --target x86_64-pc-windows-gnu` 通过（允许 stub） |
 | P1 ✅ | 非交互：`fish -c 'echo hi'`、内建、外部命令、管道/重定向、noclobber、退出码 | wine 下运行基本脚本 |
-| P2 ⏳ | 交互：VT 输入、行编辑、补全、高亮、Ctrl-C、`$status` | 需真机（Wine 无法投递控制台事件） |
-| P3 | 分页器、`fish_config` 相关、终端查询协议 | — |
-| P4 ◐ | `jobs`/`fg`/`wait`/`disown`、控制台事件映射、Job Object 整组终止已完成；交互式 `bg`/`fg`（挂起/恢复）未接入 | — |
+| P2 ◐ | 交互：raw/cooked 控制台模式、VT 输入 + `INPUT_RECORD` 回落、尺寸事件、行编辑/补全/高亮、Ctrl-C、`$status` | 代码已落地；行编辑/补全/高亮/Ctrl-C 需真机（Wine 不为键入生成控制台键事件） |
+| P3 ◐ | 分页器、`fish_config` 相关、终端查询协议（Windows 上整体跳过探测，见 todo） | 分页器/`fish_config` 需真机 |
+| P4 ✅ | `jobs`/`fg`/`wait`/`disown`、控制台事件映射、Job Object 整组终止；挂起/恢复按 Windows 语义不实现（见 todo） | 控制台事件需真机 |
 | P5 | 打包（便携 zip/安装包）、PATH 默认值、文档 | — |
 
 剩余细项见 `doc_internal/windows-port-todo.md`。

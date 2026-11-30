@@ -1,6 +1,8 @@
 //! Implementation of the read builtin.
 
 use super::prelude::*;
+#[cfg(unix)]
+use crate::wutil::perror_nix;
 use crate::{
     builtins::{Error, set::set_export_mode},
     common::valid_var_name,
@@ -18,10 +20,10 @@ use crate::{
     tokenizer::{Tok, TokFlags, Tokenizer},
     wutil,
 };
-#[cfg(unix)]
-use crate::wutil::perror_nix;
 
 use fish_common::{UnescapeStringStyle, escape, read_blocked, unescape_string};
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 use fish_wcstringutil::{split_about, split_string_tok};
 use fish_widestring::bytes2wcstring;
 #[cfg(unix)]
@@ -29,11 +31,9 @@ use nix::unistd::{Whence, lseek};
 use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::os::fd::RawFd;
-#[cfg(windows)]
-use fish_sys::fd::RawFd;
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TokenOutputMode {

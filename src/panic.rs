@@ -1,9 +1,9 @@
 use crate::{common::get_program_name, nix::isatty, threads::is_main_thread};
+#[cfg(windows)]
+use fish_common::STDIN_FILENO;
 use fish_common::read_blocked;
 #[cfg(not(windows))]
 use libc::STDIN_FILENO;
-#[cfg(windows)]
-use fish_common::STDIN_FILENO;
 use std::{
     panic::{UnwindSafe, set_hook, take_hook},
     sync::{

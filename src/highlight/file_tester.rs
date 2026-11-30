@@ -24,17 +24,17 @@ use libc::PATH_MAX;
 /// Longest path we bother highlighting; same as `PATH_MAX` on Unix.
 #[cfg(windows)]
 const PATH_MAX: u32 = 4096;
-#[cfg(unix)]
-use nix::unistd::AccessFlags;
+#[cfg(windows)]
+use crate::fds::BorrowedFd;
 #[cfg(windows)]
 use fish_sys::windows::AccessFlags;
+#[cfg(unix)]
+use nix::unistd::AccessFlags;
 use std::collections::{HashMap, hash_map};
 #[cfg(apple)]
 use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
-#[cfg(windows)]
-use crate::fds::BorrowedFd;
 
 // This is used only internally to this file, and is exposed only for testing.
 #[derive(Clone, Copy, Default)]

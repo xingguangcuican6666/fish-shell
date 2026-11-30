@@ -1,5 +1,9 @@
 // The fish parser. Contains functions for parsing and evaluating code.
 
+#[cfg(windows)]
+use crate::fds::{BEST_O_SEARCH, OwnedFd, wopen_dir};
+#[cfg(unix)]
+use crate::fds::{BEST_O_SEARCH, open_dir};
 use crate::{
     ast::{self, Node},
     builtins::STATUS_ILLEGAL_CMD,
@@ -27,12 +31,6 @@ use crate::{
     wait_handle::WaitHandleStore,
     wutil::perror_nix,
 };
-#[cfg(unix)]
-use crate::fds::{BEST_O_SEARCH, open_dir};
-#[cfg(windows)]
-use crate::fds::{BEST_O_SEARCH, OwnedFd, wopen_dir};
-#[cfg(unix)]
-use std::os::fd::OwnedFd;
 use assert_matches::assert_matches;
 use fish_common::{
     EscapeFlags, EscapeStringStyle, FilenameRef, ScopedCell, ScopedRefCell, escape_string,
@@ -41,13 +39,15 @@ use fish_util::get_time;
 use fish_widestring::{WExt as _, wcs2bytes};
 #[cfg(unix)]
 use libc::c_int;
-#[cfg(windows)]
-use std::os::raw::c_int;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::ops::DerefMut;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::raw::c_int;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1512,7 +1512,15 @@ pub enum LoopStatus {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::CancelBehavior;
     use super::Parser;
+    #[cfg(unix)]
+    use crate::io::IoBufferfill;
+    #[cfg(unix)]
+    use crate::reader::fake_scoped_reader;
+    #[cfg(unix)]
+    use crate::signal::{signal_reset_handlers, signal_set_handlers};
     use crate::{
         ast::{self, Ast, JobList, Kind, Node, Traversal, is_same_node},
         expand::ExpandFlags,
@@ -1525,21 +1533,9 @@ mod tests {
         tests::prelude::*,
     };
     #[cfg(unix)]
-    use super::CancelBehavior;
-    #[cfg(unix)]
-    use crate::{
-        env::EnvStack,
-        reader::reader_reset_interrupted,
-        signal::signal_clear_cancel,
-    };
+    use crate::{env::EnvStack, reader::reader_reset_interrupted, signal::signal_clear_cancel};
     use fish_wcstringutil::join_strings;
     use fish_widestring::str2wcstring;
-    #[cfg(unix)]
-    use crate::io::IoBufferfill;
-    #[cfg(unix)]
-    use crate::reader::fake_scoped_reader;
-    #[cfg(unix)]
-    use crate::signal::{signal_reset_handlers, signal_set_handlers};
     #[cfg(unix)]
     use libc::SIGINT;
     #[cfg(unix)]

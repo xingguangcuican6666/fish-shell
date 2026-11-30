@@ -7,11 +7,13 @@
 //! The current implementation is less smart than ncurses allows and can not for example move blocks
 //! of text around to handle text insertion.
 
-use crate::common::{get_omitted_newline_str, has_working_tty_timestamps};
 #[cfg(unix)]
 use crate::common::shell_modes;
+use crate::common::{get_omitted_newline_str, has_working_tty_timestamps};
 use crate::editable_line::line_at_cursor;
 use crate::env::Environment;
+#[cfg(windows)]
+use crate::fds::RawFd;
 use crate::flog::{flog, flogf};
 use crate::global_safety::RelaxedAtomicBool;
 use crate::highlight::{HighlightColorResolver, HighlightRole, HighlightSpec};
@@ -34,8 +36,6 @@ use fish_widestring::{ELLIPSIS_CHAR, wcs2bytes};
 use libc::{STDERR_FILENO, STDOUT_FILENO};
 #[cfg(unix)]
 use nix::sys::termios;
-#[cfg(windows)]
-use crate::fds::RawFd;
 #[cfg(windows)]
 const STDERR_FILENO: RawFd = 2;
 #[cfg(windows)]

@@ -14,12 +14,12 @@ use crate::tty_handoff::{TERMINAL_OS_NAME, get_scroll_content_up_capability, xtv
 use crate::wutil::{self, waccess, wbasename, wdirname, wrealpath};
 use cfg_if::cfg_if;
 use fish_feature_flags::{self as features, feature_test};
+#[cfg(windows)]
+use fish_sys::windows::AccessFlags;
 use fish_util::wcsfilecmp_glob;
 use fish_widestring::{bytes2wcstring, osstr2wcstring, str2wcstring, wcs2bytes};
 #[cfg(unix)]
 use nix::unistd::AccessFlags;
-#[cfg(windows)]
-use fish_sys::windows::AccessFlags;
 use rust_embed::RustEmbed;
 
 /// Create an enum with name `$name`.

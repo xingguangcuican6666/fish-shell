@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 use crate::builtins::Error;
+use crate::err_str;
 #[cfg(unix)]
 use crate::fds::make_fd_blocking;
 #[cfg(unix)]
@@ -14,7 +15,6 @@ use crate::tokenizer::tok_command;
 use crate::tty_handoff::TtyHandoff;
 #[cfg(unix)]
 use crate::{env::EnvMode, err_fmt};
-use crate::err_str;
 #[cfg(unix)]
 use fish_common::STDIN_FD;
 #[cfg(unix)]

@@ -9,10 +9,10 @@
 
 use std::ops::ControlFlow;
 
-#[cfg(unix)]
-use libc::{SIGHUP, STDIN_FILENO, VEOF, VINTR};
 #[cfg(windows)]
 use crate::fds::RawFd;
+#[cfg(unix)]
+use libc::{SIGHUP, STDIN_FILENO, VEOF, VINTR};
 #[cfg(windows)]
 const STDIN_FILENO: RawFd = 0;
 #[cfg(windows)]
@@ -55,6 +55,8 @@ mod modes {
     }
 }
 
+#[cfg(unix)]
+use crate::tty_handoff::TtyHandoff;
 use crate::{
     builtins::Error,
     common::{PROGRAM_NAME, get_program_name},
@@ -76,8 +78,6 @@ use crate::{
     },
     threads, topic_monitor,
 };
-#[cfg(unix)]
-use crate::tty_handoff::TtyHandoff;
 use fish_wgetopt::{ArgType, WGetopter, WOption, wopt};
 use fish_widestring::osstr2wcstring;
 
@@ -333,13 +333,13 @@ pub fn main() {
 }
 
 fn throwing_main() -> i32 {
+    #[cfg(windows)]
+    use crate::fds::RawFd;
     use crate::io::FdOutputStream;
     use crate::io::IoChain;
     use crate::io::OutputStream::Fd;
     #[cfg(unix)]
     use libc::{STDERR_FILENO, STDOUT_FILENO};
-    #[cfg(windows)]
-    use crate::fds::RawFd;
     #[cfg(windows)]
     const STDERR_FILENO: RawFd = 2;
     #[cfg(windows)]

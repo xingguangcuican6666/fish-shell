@@ -94,9 +94,7 @@ impl TimerSnapshot {
         );
         #[cfg(windows)]
         let (mut fish_sys, mut fish_usr, mut child_sys, mut child_usr) = (
-            t2.cpu_fish
-                .system
-                .saturating_sub(t1.cpu_fish.system),
+            t2.cpu_fish.system.saturating_sub(t1.cpu_fish.system),
             t2.cpu_fish.user.saturating_sub(t1.cpu_fish.user),
             t2.cpu_children
                 .system

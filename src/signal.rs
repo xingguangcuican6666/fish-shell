@@ -726,8 +726,12 @@ mod windows {
             let mut buf = [0u8; 64];
             console::drain_wake(&mut buf);
             if CANCEL_PENDING.load(Ordering::Relaxed) {
-                // Now that we are on a normal thread, tell the topic monitor.
-                crate::topic_monitor::principal().post(Topic::SigHupIntTerm);
+                // Now that we are on a normal thread, tell the topic monitor. A reader running
+                // without `topic_monitor::init` (the `fish_key_reader` builtin) has no principal,
+                // and the topic is then unnecessary: the reader wakes on the byte itself.
+                if let Some(tm) = crate::topic_monitor::try_principal() {
+                    tm.post(Topic::SigHupIntTerm);
+                }
                 cancelled = true;
             }
         }
@@ -1000,12 +1004,18 @@ mod windows {
 
         #[test]
         fn test_signal_parse() {
-            assert_eq!(RawSignal::parse(L!("SIGHUP")), Some(RawSignal::new(libc::SIGHUP)));
+            assert_eq!(
+                RawSignal::parse(L!("SIGHUP")),
+                Some(RawSignal::new(libc::SIGHUP))
+            );
             assert_eq!(
                 RawSignal::parse(L!("sigwinch")),
                 Some(RawSignal::new(libc::SIGWINCH))
             );
-            assert_eq!(RawSignal::parse(L!("TSTP")), Some(RawSignal::new(libc::SIGTSTP)));
+            assert_eq!(
+                RawSignal::parse(L!("TSTP")),
+                Some(RawSignal::new(libc::SIGTSTP))
+            );
             assert_eq!(RawSignal::parse(L!("SIGFOO")), None);
             assert_eq!(RawSignal::parse(L!("0")), None);
         }

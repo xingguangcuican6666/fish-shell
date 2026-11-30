@@ -56,7 +56,13 @@ impl FileId {
     /// identity from the handle when one is available (see [`file_id_for_path`]).
     #[cfg(windows)]
     pub fn from_md(buf: &Metadata) -> Self {
-        Self::from_md_with_identity(buf, DevInode { device: 0, inode: 0 })
+        Self::from_md_with_identity(
+            buf,
+            DevInode {
+                device: 0,
+                inode: 0,
+            },
+        )
     }
 
     /// Windows: build a FileId from metadata plus a (device, inode) pair obtained from a handle.
@@ -108,7 +114,10 @@ pub fn file_id_for_path(path: &wstr) -> std::io::Result<FileId> {
             .ok()
             .and_then(|fd| fish_sys::windows::file_id_for_fd(fd))
             .map(|(device, inode)| DevInode { device, inode })
-            .unwrap_or(DevInode { device: 0, inode: 0 });
+            .unwrap_or(DevInode {
+                device: 0,
+                inode: 0,
+            });
         Ok(FileId::from_md_with_identity(&md, dev_inode))
     }
 }

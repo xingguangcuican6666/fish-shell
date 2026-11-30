@@ -3,9 +3,11 @@ use super::{
     decode::{DisplayBytes, LONG_READ_TIMEOUT, on_byte_read},
 };
 #[cfg(unix)]
-use crate::common::{WSL, is_windows_subsystem_for_linux};
-#[cfg(unix)]
 use crate::common::shell_modes;
+#[cfg(unix)]
+use crate::common::{WSL, is_windows_subsystem_for_linux};
+#[cfg(windows)]
+use crate::fd_readable_set::is_fd_readable;
 use crate::{
     env::{EnvStack, Environment as _},
     fd_readable_set::{FdReadableSet, Timeout},
@@ -18,17 +20,17 @@ use crate::{
 };
 use fish_common::read_blocked;
 use fish_feature_flags::{FeatureFlag, feature_test};
+#[cfg(windows)]
+use fish_sys::console_input::Pump;
 #[cfg(unix)]
 use nix::errno::Errno;
 #[cfg(unix)]
 use nix::sys::{select::FdSet, signal::SigSet, time::TimeSpec};
-#[cfg(windows)]
-use crate::fd_readable_set::is_fd_readable;
 
-#[cfg(unix)]
-use std::os::fd::{BorrowedFd, RawFd};
 #[cfg(windows)]
 use crate::fds::{BorrowedFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::{BorrowedFd, RawFd};
 
 /// Windows has no `<termios.h>`; the interrupt character is always ^C on the console.
 #[cfg(windows)]
@@ -766,6 +768,15 @@ pub trait InputEventQueuer {
             }
             return None;
         }
+        #[cfg(windows)]
+        {
+            // Console input lives in a byte queue filled from console records; take the rest of
+            // the pending sequence from there without waiting for another key.
+            if let Some(pending) = fish_sys::console_input::take_byte() {
+                buffer.push(pending);
+                return Some(pending);
+            }
+        }
         let next = readb(fd)?;
         buffer.push(next);
         Some(next)
@@ -825,21 +836,95 @@ pub(super) fn readb(in_fd: RawFd) -> Option<u8> {
 }
 
 #[cfg(windows)]
+/// Wait for the next input event, translating console key records into bytes.
+///
+/// The console has no `select()`: keyboard input is either read as VT bytes (when
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` is on) or as `INPUT_RECORD`s. [`fish_sys::console_input`]
+/// turns both into the byte stream the rest of fish expects, and records window-size changes.
 pub(super) fn next_input_event(
     in_fd: RawFd,
     ioport_fd: RawFd,
     timeout: Timeout,
 ) -> InputEventTrigger {
-    // Windows has no EINTR; check_readable() returns 0 for "nothing ready" only, and a
-    // console/pipe wait that fails means the input handle is gone.
+    // Not a console (a script fed through a pipe, a redirected file): read bytes like any fd.
+    if fish_sys::console_input::console_input_available(in_fd).is_none() {
+        return next_input_event_from_fd(in_fd, ioport_fd, timeout);
+    }
+
+    let deadline = match timeout {
+        Timeout::Forever => None,
+        Timeout::Duration(d) => Some(std::time::Instant::now() + d),
+    };
+    loop {
+        // Hand out bytes left over from the last batch of console records.
+        if let Some(byte) = fish_sys::console_input::pop_byte() {
+            return InputEventTrigger::Byte(byte);
+        }
+        // A window-size change arrived. Unix reports it as an interruption of the wait; do the
+        // same so the reader rescans the terminal size.
+        if fish_sys::console_input::take_resize() {
+            return InputEventTrigger::Interrupted;
+        }
+
+        let mut fdset = FdReadableSet::new();
+        fdset.clear();
+        fdset.add(in_fd);
+        fdset.add(ioport_fd);
+        let notifier = default_notifier();
+        let notifier_fd = notifier.notification_fd();
+        if let Some(notifier_fd) = notifier_fd {
+            fdset.add(notifier_fd);
+        }
+
+        // Wait in short slices: a console handle is always "readable", so the wait is really just
+        // a sleep that also lets console control events reach the main thread.
+        let slice = match deadline {
+            None => Duration::from_millis(50),
+            Some(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return InputEventTrigger::TimeoutElapsed;
+                }
+                (deadline - now).min(Duration::from_millis(50))
+            }
+        };
+        let readable = fdset.check_readable(Timeout::Duration(slice));
+        if readable <= 0 {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return InputEventTrigger::TimeoutElapsed;
+            }
+            continue;
+        }
+
+        if let Some(notifier_fd) = notifier_fd {
+            if fdset.test(notifier_fd) && notifier.notification_fd_became_readable(notifier_fd) {
+                return InputEventTrigger::UvarNotified;
+            }
+        }
+        if fdset.test(in_fd) {
+            // Drain every pending console record into the byte queue in one go.
+            match fish_sys::console_input::pump(in_fd) {
+                Pump::Bytes | Pump::Nothing => continue,
+                Pump::Closed => return InputEventTrigger::Eof,
+                Pump::NotConsole => {
+                    return readb(in_fd).map_or(InputEventTrigger::Eof, InputEventTrigger::Byte);
+                }
+            }
+        }
+        if fdset.test(ioport_fd) {
+            return InputEventTrigger::IOPortNotified;
+        }
+    }
+}
+#[cfg(windows)]
+/// The plain fd-based wait, used when the input handle is not a console.
+fn next_input_event_from_fd(in_fd: RawFd, ioport_fd: RawFd, timeout: Timeout) -> InputEventTrigger {
     let mut fdset = FdReadableSet::new();
     loop {
         fdset.clear();
         fdset.add(in_fd);
-        // Add the completion ioport (possibly -1 - a no-op).
         fdset.add(ioport_fd);
 
-        // Get the uvar notifier fd (possibly none).
         let notifier = default_notifier();
         let notifier_fd = notifier.notification_fd();
         if let Some(notifier_fd) = notifier_fd {
@@ -852,7 +937,6 @@ pub(super) fn next_input_event(
             return InputEventTrigger::TimeoutElapsed;
         }
 
-        // The priority order is: uvars, stdin, ioport.
         if let Some(notifier_fd) = notifier_fd {
             if fdset.test(notifier_fd) && notifier.notification_fd_became_readable(notifier_fd) {
                 return InputEventTrigger::UvarNotified;
@@ -930,7 +1014,10 @@ pub(super) fn next_input_event(
 #[cfg(windows)]
 pub fn check_fd_readable(in_fd: BorrowedFd, timeout: Duration) -> bool {
     // Windows has no pselect(); wait on the handle behind the fd.
-    is_fd_readable(in_fd.as_raw_fd(), crate::fd_readable_set::Timeout::Duration(timeout))
+    is_fd_readable(
+        in_fd.as_raw_fd(),
+        crate::fd_readable_set::Timeout::Duration(timeout),
+    )
 }
 
 #[cfg(unix)]
@@ -992,6 +1079,12 @@ impl InputEventQueuer for InputEventQueue {
     }
 
     fn select_interrupted(&mut self) {
+        #[cfg(windows)]
+        {
+            // On Windows a console window resize arrives as an interruption of the wait (there is
+            // no SIGWINCH), and the size itself is rescanned by the reader.
+            crate::termsize::signal_safe_termsize_invalidate_tty();
+        }
         if reader_test_and_clear_interrupted() != 0 {
             self.enqueue_interrupt_key();
         }

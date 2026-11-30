@@ -40,17 +40,17 @@ use crate::{
 };
 use fish_common::{UnescapeStringStyle, unescape_string};
 use fish_wcstringutil::{subsequence_in_string, trim_in_place};
-use fish_widestring::{ANY_STRING, bytes2wcstring, subslice_position};
-#[cfg(windows)]
-use fish_widestring::str2wcstring;
 #[cfg(unix)]
 use fish_widestring::cstr2wcstring;
+#[cfg(windows)]
+use fish_widestring::str2wcstring;
+use fish_widestring::{ANY_STRING, bytes2wcstring, subslice_position};
+use lru::LruCache;
+use rand::RngExt as _;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
 #[cfg(unix)]
 use std::mem::MaybeUninit;
-use lru::LruCache;
-use rand::RngExt as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -1125,7 +1125,8 @@ fn format_history_record(
     // documented conversion directives on top of SYSTEMTIME.
     #[cfg(windows)]
     if let Some(show_time_format) = show_time_format {
-        if let Some(text) = crate::win32::strftime_local(show_time_format, item.last_added_timestamp())
+        if let Some(text) =
+            crate::win32::strftime_local(show_time_format, item.last_added_timestamp())
         {
             result.push_utfstr(&str2wcstring(&text));
         }

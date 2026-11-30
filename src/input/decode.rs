@@ -7,6 +7,16 @@ use super::{
 };
 #[cfg(unix)]
 use crate::common::shell_modes;
+#[cfg(windows)]
+use crate::reader::win_tty::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
+    maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
+};
+#[cfg(unix)]
+use crate::tty_handoff::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
+    maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
+};
 use crate::{
     fd_readable_set::Timeout,
     flog::{FloggableDisplay, flog},
@@ -14,16 +24,6 @@ use crate::{
         self, Key, Modifiers, ViewportPosition, alt, canonicalize_control_char,
         canonicalize_keyed_control_char, char_to_symbol, function_key, shift,
     },
-};
-#[cfg(unix)]
-use crate::tty_handoff::{
-    SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
-    maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
-};
-#[cfg(windows)]
-use crate::reader::win_tty::{
-    SCROLL_CONTENT_UP_TERMINFO_CODE, TERMINAL_OS_NAME, XTGETTCAP_QUERY_OS_NAME, XTVERSION,
-    maybe_set_kitty_keyboard_capability, maybe_set_scroll_content_up_capability,
 };
 use fish_widestring::{WString, bytes2wcstring, encode_byte_to_char, fish_reserved_codepoint};
 use std::time::Duration;

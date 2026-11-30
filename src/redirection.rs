@@ -3,14 +3,14 @@
 use crate::io::IoChain;
 use crate::prelude::*;
 use crate::wutil::fish_wcstoi;
-#[cfg(unix)]
-use nix::fcntl::OFlag;
 #[cfg(windows)]
 use fish_sys::OFlag;
-#[cfg(unix)]
-use std::os::fd::RawFd;
 #[cfg(windows)]
 use fish_sys::fd::RawFd;
+#[cfg(unix)]
+use nix::fcntl::OFlag;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum RedirectionMode {

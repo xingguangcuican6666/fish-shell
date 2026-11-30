@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use crate::tty_handoff::{XTVERSION, konsole_version};
 // Generic output functions.
+#[cfg(windows)]
+use crate::fds::RawFd;
 use crate::{flog, prelude::*, should_flog};
 use crate::{
     screen::{is_dumb, only_grayscale},
@@ -11,21 +13,19 @@ use fish_color::{Color, Color24};
 use fish_common::{EscapeStringStyle, escape_string, write_loop};
 use fish_feature_flags::FeatureFlag;
 use fish_widestring::{wcs2bytes, wcs2bytes_appending};
-use std::sync::Mutex;
-#[cfg(unix)]
-use std::sync::LazyLock;
-use std::{
-    cell::{RefCell, RefMut},
-    ops::{Deref, DerefMut},
-};
 #[cfg(unix)]
 use std::os::fd::RawFd;
-#[cfg(windows)]
-use crate::fds::RawFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt as _;
+#[cfg(unix)]
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::{
+    cell::{RefCell, RefMut},
+    ops::{Deref, DerefMut},
+};
 
 #[cfg(unix)]
 type CInt = libc::c_int;
@@ -193,7 +193,9 @@ fn is_st_256color() -> bool {
     }
     #[cfg(windows)]
     {
-        term.as_os_str().encode_wide().eq("st-256color".encode_utf16())
+        term.as_os_str()
+            .encode_wide()
+            .eq("st-256color".encode_utf16())
     }
 }
 

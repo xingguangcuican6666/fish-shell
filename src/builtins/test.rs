@@ -3,10 +3,10 @@ use crate::{err_str, should_flog};
 use fish_feature_flags::{FeatureFlag, feature_test};
 
 mod test_expressions {
-    #[cfg(unix)]
-    use nix::unistd::{AccessFlags, Gid, Uid};
     #[cfg(windows)]
     use fish_sys::windows::AccessFlags;
+    #[cfg(unix)]
+    use nix::unistd::{AccessFlags, Gid, Uid};
 
     use super::*;
 
@@ -951,7 +951,10 @@ mod test_expressions {
                 const S_ISVTX: u32 = 0;
 
                 #[cfg(unix)]
-                let (is_uid, is_gid) = (md.gid() == Gid::effective().as_raw(), md.uid() == Uid::effective().as_raw());
+                let (is_uid, is_gid) = (
+                    md.gid() == Gid::effective().as_raw(),
+                    md.uid() == Uid::effective().as_raw(),
+                );
                 // Windows ACLs have no POSIX owner/group to compare against.
                 #[cfg(windows)]
                 #[allow(unused_variables)]

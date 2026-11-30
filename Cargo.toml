@@ -44,6 +44,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
   "Win32_Storage_FileSystem",
   "Win32_System_Time",
+  "Win32_UI_Input_KeyboardAndMouse",
 ] }
 fish-widestring = { path = "crates/widestring" }
 fluent = { git = "https://github.com/projectfluent/fluent-rs", rev = "0f87afbbc3fe7d20c61a3fc75cb5d0e123aefdda" }

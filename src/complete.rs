@@ -33,9 +33,11 @@ use fish_wcstringutil::{
     StringFuzzyMatch, string_fuzzy_match_string, string_prefixes_string,
     string_suffixes_string_case_insensitive, strip_executable_suffix,
 };
+use fish_widestring::WExt as _;
 #[cfg(all(unix, not(target_os = "android")))]
 use fish_widestring::charptr2wcstring;
-use fish_widestring::WExt as _;
+#[cfg(all(unix, not(target_os = "android")))]
+use std::time::{Duration, Instant};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
@@ -46,8 +48,6 @@ use std::{
         atomic::{self, AtomicUsize},
     },
 };
-#[cfg(all(unix, not(target_os = "android")))]
-use std::time::{Duration, Instant};
 // Completion description strings, mostly for different types of files, such as sockets, block
 // devices, etc.
 //

@@ -16,6 +16,8 @@ use crate::{
 use fish_common::{UnescapeFlags, UnescapeStringStyle, unescape_string};
 use fish_fallback::wcscasecmp;
 use fish_feature_flags::{FeatureFlag, feature_test};
+#[cfg(windows)]
+use fish_sys::AccessFlags;
 use fish_wcstringutil::{
     CaseSensitivity, string_fuzzy_match_string, string_suffixes_string_case_insensitive,
     strip_executable_suffix,
@@ -23,13 +25,9 @@ use fish_wcstringutil::{
 use fish_widestring::{ANY_CHAR, ANY_STRING, ANY_STRING_RECURSIVE};
 #[cfg(unix)]
 use nix::unistd::AccessFlags;
-#[cfg(windows)]
-use fish_sys::AccessFlags;
-use std::{
-    borrow::Cow, cell::LazyCell, cmp::Ordering, collections::HashSet,
-};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
+use std::{borrow::Cow, cell::LazyCell, cmp::Ordering, collections::HashSet};
 
 localizable_consts!(
     COMPLETE_EXEC_DESC "command"

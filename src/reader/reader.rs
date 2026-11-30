@@ -217,7 +217,9 @@ fn zeroed_termios() -> Termios {
 }
 
 #[cfg(windows)]
-fn zeroed_termios() -> Termios {}
+fn zeroed_termios() -> Termios {
+    crate::win32::RawConsoleMode::new()
+}
 
 pub static SHELL_MODES: LazyLock<Mutex<Termios>> = LazyLock::new(|| Mutex::new(zeroed_termios()));
 
@@ -226,6 +228,12 @@ pub static SHELL_MODES: LazyLock<Mutex<Termios>> = LazyLock::new(|| Mutex::new(z
 static TERMINAL_MODE_ON_STARTUP: OnceLock<libc::termios> = OnceLock::new();
 #[cfg(windows)]
 static TERMINAL_MODE_ON_STARTUP: OnceLock<Termios> = OnceLock::new();
+
+/// The console input/output modes fish found when it started, so they can be given back.
+///
+/// Set by `reader_init`; `None` when stdin is not a console (so there is nothing to restore).
+#[cfg(windows)]
+static CONSOLE_MODE_ON_STARTUP: Mutex<Option<crate::win32::RawConsoleMode>> = Mutex::new(None);
 
 /// Mode we use to execute programs.
 #[cfg_attr(windows, allow(dead_code))]
@@ -288,16 +296,27 @@ fn redirect_tty_after_sighup() {
 }
 
 fn querying_allowed(vars: &dyn Environment) -> bool {
-    fish_feature_flags::feature_test(FeatureFlag::QueryTerm)
-        && !is_dumb()
-        && {
-            // TODO(term-workaround)
-            vars.get(MIDNIGHT_COMMANDER_SID).is_none()
-        }
-        && {
-            // Could use /dev/tty in future.
-            isatty(STDOUT_FILENO)
-        }
+    // The Windows console answers some of these queries but not the interesting ones (kitty
+    // keyboard, XTGETTCAP, background color). A console that answers none of them would make fish
+    // stall for the full query timeout at startup, so the probe is skipped entirely there.
+    #[cfg(windows)]
+    {
+        let _ = vars;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        fish_feature_flags::feature_test(FeatureFlag::QueryTerm)
+            && !is_dumb()
+            && {
+                // TODO(term-workaround)
+                vars.get(MIDNIGHT_COMMANDER_SID).is_none()
+            }
+            && {
+                // Could use /dev/tty in future.
+                isatty(STDOUT_FILENO)
+            }
+    }
 }
 
 pub struct TerminalInitResult {
@@ -1141,7 +1160,13 @@ pub fn reader_init(will_restore_foreground_pgroup: bool) {
         }
     }
     #[cfg(windows)]
-    let _ = terminal_mode_on_startup;
+    {
+        let _ = terminal_mode_on_startup;
+        if is_interactive_session() && fish_sys::isatty(0) {
+            // Remember the modes the console had before fish touched them.
+            *CONSOLE_MODE_ON_STARTUP.lock().unwrap() = Some(crate::win32::snapshot_console_mode());
+        }
+    }
 }
 
 pub fn reader_deinit(restore_foreground_pgroup: bool) {
@@ -1161,7 +1186,14 @@ pub fn reader_deinit(restore_foreground_pgroup: bool) {
 /// otherwise we won't think we own the terminal.
 pub fn restore_term_mode() {
     #[cfg(windows)]
-    return;
+    {
+        if !is_interactive_session() {
+            return;
+        }
+        if let Some(snapshot) = *CONSOLE_MODE_ON_STARTUP.lock().unwrap() {
+            crate::win32::restore_console_mode(snapshot);
+        }
+    }
     #[cfg(unix)]
     {
         if !is_interactive_session() || tcgetpgrp(STDIN_FD) != Ok(getpgrp()) {
@@ -2793,7 +2825,9 @@ impl<'a> Reader<'a> {
                 }
             }
             #[cfg(windows)]
-            let _ = old_modes;
+            if let Some(old_modes) = old_modes {
+                term_restore_modes(old_modes);
+            }
             Outputter::stdoutput().borrow_mut().reset_text_face();
         }
         let result = self
@@ -4860,37 +4894,65 @@ impl ReaderData {
     }
 }
 
-// Windows has no termios: terminal modes are emulated as an empty value and every
-// termios/job-control operation below is a no-op. Interactive input decoding is driven by
-// the console's VT input mode instead, so there is no mode to set.
+// Windows has no termios. There are two console modes instead: an "external" one where the
+// console does its usual line editing and echo, and fish's own raw mode (`win32::set_raw_console_mode`
+// / `restore_console_mode`). The termios-shaped stubs below map onto those two.
 
-/// Give up control of terminal. No-op on Windows.
-#[cfg(windows)]
-fn term_donate(_quiet: bool /* = false */) {}
-
-/// Copy the (potentially changed) terminal modes and use them from now on. No-op on Windows.
+/// The console modes are owned by Windows, not settable by the foreground program, so there is
+/// nothing to copy back.
 #[cfg(windows)]
 pub fn term_copy_modes() {}
 
+/// Put the console into fish's raw mode.
 #[cfg(windows)]
-pub fn set_shell_modes(_fd: RawFd, _whence: &str) -> bool {
+pub fn set_shell_modes(fd: RawFd, whence: &str) -> bool {
+    if !fish_sys::isatty(fd) {
+        // Not a console: there are no modes to set, and treating this as success matches what
+        // fish does when it reads from a redirected stdin.
+        return true;
+    }
+    crate::win32::set_raw_console_mode(false);
+    crate::flogf!(reader, "set console raw mode (%s)", whence);
     true
 }
 
+/// Set fish's raw mode for the duration of a read, remembering the current modes.
+///
+/// Returns the snapshot `readline` restores afterwards, or `None` when stdin is not a console
+/// (mirroring the Unix version, which returns `None` if `tcgetattr` fails).
 #[cfg(windows)]
-pub fn set_shell_modes_temporarily(_inputfd: RawFd) -> Option<Termios> {
-    None
+pub fn set_shell_modes_temporarily(inputfd: RawFd) -> Option<Termios> {
+    if !fish_sys::isatty(inputfd) {
+        return None;
+    }
+    let snapshot = crate::win32::snapshot_console_mode();
+    crate::win32::set_raw_console_mode(false);
+    Some(snapshot)
 }
 
-/// Grab control of terminal. No-op on Windows.
+/// Give the console the modes captured by `set_shell_modes_temporarily`.
 #[cfg(windows)]
-fn term_steal(_copy_modes: bool) {}
+fn term_restore_modes(modes: Termios) {
+    crate::win32::restore_console_mode(modes);
+}
 
-/// Initialize data for interactive use. There is no tty ownership or job control to set up.
+/// Grab control of terminal: back to fish's raw mode.
+#[cfg(windows)]
+fn term_steal(copy_modes: bool) {
+    if copy_modes {
+        term_copy_modes();
+    }
+    set_shell_modes(STDIN_FD, "shell");
+    signal_safe_termsize_invalidate_tty();
+}
+
+/// Initialize data for interactive use. There is no tty ownership or job control to set up, but
+/// the console does need its raw input/output modes turned on.
 #[cfg(windows)]
 fn reader_interactive_init() {
     assert_is_main_thread();
     signal_set_handlers_once(true);
+    set_shell_modes(STDIN_FD, "interactive init");
     signal_safe_termsize_invalidate_tty();
 }
 
@@ -6584,7 +6646,12 @@ fn reader_run_command(parser: &mut Parser, cmd: &wstr) -> EvalRes {
     Outputter::stdoutput()
         .borrow_mut()
         .set_text_face(TextFace::terminal_default());
+    // Hand the console back to its normal line editing, but leave output in VT mode: fish keeps
+    // drawing (prompts, pager) while the command runs.
+    #[cfg(unix)]
     term_donate(false);
+    #[cfg(windows)]
+    crate::win32::set_cooked_console_input();
 
     let time_before = Instant::now();
     let eval_res = parser.eval(cmd, &IoChain::new());

@@ -1,12 +1,12 @@
 use super::prelude::*;
+use crate::{err_fmt, err_str, parser::Block, reader::reader_read};
 #[cfg(unix)]
 use crate::{err_raw, fds::wopen_cloexec};
-use crate::{err_fmt, err_str, parser::Block, reader::reader_read};
 use fish_common::{FilenameRef, escape};
-#[cfg(windows)]
-use fish_widestring::wcs2osstring;
 #[cfg(any(unix, windows))]
 use fish_widestring::str2wcstring;
+#[cfg(windows)]
+use fish_widestring::wcs2osstring;
 #[cfg(unix)]
 use nix::{fcntl::OFlag, sys::stat::Mode};
 #[cfg(unix)]
@@ -39,7 +39,9 @@ pub fn source(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
 
     if argc == optind || args[optind] == "-" {
         if streams.is_stdin_closed() {
-            err_str!("Standard input is closed").cmd(cmd).finish(streams);
+            err_str!(crate::builtins::Error::STDIN_CLOSED)
+                .cmd(cmd)
+                .finish(streams);
             return Err(STATUS_CMD_ERROR);
         }
         // Either a bare `source` which means to implicitly read from stdin or an explicit `-`.

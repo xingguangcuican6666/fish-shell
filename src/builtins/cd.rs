@@ -9,15 +9,18 @@ use crate::{
     wutil::{normalize_path, wreadlink, wrealpath},
 };
 #[cfg(unix)]
+use crate::{
+    err_raw,
+    fds::{BEST_O_SEARCH, wopen_dir},
+};
+#[cfg(unix)]
 use fish_widestring::str2wcstring;
 #[cfg(unix)]
-use crate::{err_raw, fds::{BEST_O_SEARCH, wopen_dir}};
-#[cfg(unix)]
 use nix::{errno::Errno, unistd::fchdir};
-#[cfg(unix)]
-use std::sync::Arc;
 #[cfg(windows)]
 use std::io;
+#[cfg(unix)]
+use std::sync::Arc;
 
 // Return whether a cd path is relative to the current directory.
 fn is_relative_cd_path(path: &wstr) -> bool {

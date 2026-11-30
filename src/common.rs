@@ -11,8 +11,9 @@ use fish_fallback::fish_wcwidth;
 use fish_widestring::subslice_position;
 #[cfg(unix)]
 use nix::sys::termios::Termios;
+/// On Windows the "terminal mode" is the console input/output mode snapshot.
 #[cfg(windows)]
-pub type Termios = ();
+pub type Termios = crate::win32::RawConsoleMode;
 use std::{
     env,
     sync::{MutexGuard, OnceLock, atomic::Ordering},
