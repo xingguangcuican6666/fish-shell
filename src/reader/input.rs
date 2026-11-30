@@ -7,7 +7,10 @@ use crate::{
     signal::signal_clear_cancel,
 };
 use fish_common::escape;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 use fish_widestring::{WString, bytes2wcstring};
+#[cfg(unix)]
 use std::os::fd::RawFd;
 
 impl<'a> InputEventQueuer for Reader<'a> {

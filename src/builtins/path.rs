@@ -2,6 +2,7 @@ use crate::builtins::Error;
 use crate::env::Environment as _;
 use crate::{err_fmt, err_str};
 use std::fs::Metadata;
+#[cfg(unix)]
 use std::os::unix::prelude::{FileTypeExt as _, MetadataExt as _};
 use std::time::SystemTime;
 
@@ -10,10 +11,125 @@ use crate::path::path_apply_working_directory;
 use crate::wutil::{
     file_id_for_path, lwstat, normalize_path, waccess, wbasename, wdirname, wrealpath, wstat,
 };
+#[cfg(windows)]
+use fish_sys::windows::AccessFlags;
 use fish_util::wcsfilecmp_glob;
 use fish_wcstringutil::split_string_tok;
+#[cfg(unix)]
 use libc::{PATH_MAX, S_ISGID, S_ISUID, mode_t};
+#[cfg(unix)]
 use nix::unistd::{AccessFlags, Gid, Uid};
+
+/// Windows paths are limited to 32,767 UTF-16 code units (with `\\?\` prefixes).
+#[cfg(windows)]
+const PATH_MAX: i32 = 32_767;
+
+/// The type of a user id as used by the permission filters. Windows has no POSIX user ids.
+#[cfg(unix)]
+type UserId = Uid;
+#[cfg(windows)]
+type UserId = ();
+/// The type of a group id as used by the permission filters.
+#[cfg(unix)]
+type GroupId = Gid;
+#[cfg(windows)]
+type GroupId = ();
+
+/// The effective user id, if the platform has one.
+#[cfg(unix)]
+fn effective_uid() -> Option<UserId> {
+    Some(Uid::effective())
+}
+#[cfg(windows)]
+fn effective_uid() -> Option<UserId> {
+    None
+}
+
+/// The effective group id, if the platform has one.
+#[cfg(unix)]
+fn effective_gid() -> Option<GroupId> {
+    Some(Gid::effective())
+}
+#[cfg(windows)]
+fn effective_gid() -> Option<GroupId> {
+    None
+}
+
+/// Whether `md`'s owner is `uid`. Always false on Windows, which has no POSIX owner.
+#[cfg(unix)]
+fn matches_uid(md: &Metadata, uid: Option<UserId>) -> bool {
+    uid.map(|u| u.as_raw()) == Some(md.uid())
+}
+#[cfg(windows)]
+fn matches_uid(_md: &Metadata, _uid: Option<UserId>) -> bool {
+    false
+}
+
+/// Whether `md`'s group is `gid`. Always false on Windows, which has no POSIX group.
+#[cfg(unix)]
+fn matches_gid(md: &Metadata, gid: Option<GroupId>) -> bool {
+    gid.map(|g| g.as_raw()) == Some(md.gid())
+}
+#[cfg(windows)]
+fn matches_gid(_md: &Metadata, _gid: Option<GroupId>) -> bool {
+    false
+}
+
+/// Whether `md` has the set-user-ID bit.
+#[cfg(unix)]
+fn has_suid(md: &Metadata) -> bool {
+    (md.mode() as mode_t & S_ISUID) != 0
+}
+#[cfg(windows)]
+fn has_suid(_md: &Metadata) -> bool {
+    false
+}
+
+/// Whether `md` has the set-group-ID bit.
+#[cfg(unix)]
+fn has_sgid(md: &Metadata) -> bool {
+    (md.mode() as mode_t & S_ISGID) != 0
+}
+#[cfg(windows)]
+fn has_sgid(_md: &Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_block_device(ft: &std::fs::FileType) -> bool {
+    ft.is_block_device()
+}
+#[cfg(windows)]
+fn is_block_device(_ft: &std::fs::FileType) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_char_device(ft: &std::fs::FileType) -> bool {
+    ft.is_char_device()
+}
+#[cfg(windows)]
+fn is_char_device(_ft: &std::fs::FileType) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_fifo(ft: &std::fs::FileType) -> bool {
+    ft.is_fifo()
+}
+#[cfg(windows)]
+fn is_fifo(_ft: &std::fs::FileType) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_socket(ft: &std::fs::FileType) -> bool {
+    ft.is_socket()
+}
+#[cfg(windows)]
+fn is_socket(_ft: &std::fs::FileType) -> bool {
+    false
+}
 
 // How many bytes we read() at once.
 // We use PATH_MAX here so we always get at least one path,
@@ -744,7 +860,7 @@ fn path_sort(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -
     Ok(SUCCESS)
 }
 
-fn filter_path(opts: &Options, path: &wstr, uid: Option<Uid>, gid: Option<Gid>) -> bool {
+fn filter_path(opts: &Options, path: &wstr, uid: Option<UserId>, gid: Option<GroupId>) -> bool {
     // TODO: Add moar stuff:
     // fifos, sockets, size greater than zero, setuid, ...
     // Nothing to check, file existence is checked elsewhere.
@@ -771,10 +887,10 @@ fn filter_path(opts: &Options, path: &wstr, uid: Option<Uid>, gid: Option<Gid>) 
             true => true,
             _ if t.file && ft.is_file() => true,
             _ if t.dir && ft.is_dir() => true,
-            _ if t.block && ft.is_block_device() => true,
-            _ if t.char && ft.is_char_device() => true,
-            _ if t.fifo && ft.is_fifo() => true,
-            _ if t.sock && ft.is_socket() => true,
+            _ if t.block && is_block_device(&ft) => true,
+            _ if t.char && is_char_device(&ft) => true,
+            _ if t.fifo && is_fifo(&ft) => true,
+            _ if t.sock && is_socket(&ft) => true,
             _ => false,
         };
 
@@ -816,13 +932,13 @@ fn filter_path(opts: &Options, path: &wstr, uid: Option<Uid>, gid: Option<Gid>) 
             };
 
             #[allow(clippy::if_same_then_else)]
-            if perm.suid && (md.mode() as mode_t & S_ISUID) == 0 {
+            if perm.suid && !has_suid(&md) {
                 return false;
-            } else if perm.sgid && (md.mode() as mode_t & S_ISGID) == 0 {
+            } else if perm.sgid && !has_sgid(&md) {
                 return false;
-            } else if perm.user && uid.map(|u| u.as_raw()) != Some(md.uid()) {
+            } else if perm.user && !matches_uid(&md, uid) {
                 return false;
-            } else if perm.group && gid.map(|g| g.as_raw()) != Some(md.gid()) {
+            } else if perm.group && !matches_gid(&md, gid) {
                 return false;
             }
         }
@@ -862,12 +978,12 @@ fn path_filter_maybe_is(
 
     // If we're looking for the owner/group, get our euid/egid here once.
     let uid = if opts.perms.unwrap_or_default().user {
-        Some(Uid::effective())
+        effective_uid()
     } else {
         None
     };
     let gid = if opts.perms.unwrap_or_default().group {
-        Some(Gid::effective())
+        effective_gid()
     } else {
         None
     };

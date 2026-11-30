@@ -1,4 +1,8 @@
-use std::{os::fd::RawFd, sync::LazyLock};
+#[cfg(windows)]
+use crate::fds::RawFd;
+#[cfg(unix)]
+use std::os::fd::RawFd;
+use std::sync::LazyLock;
 
 #[cfg(apple)]
 mod notifyd;

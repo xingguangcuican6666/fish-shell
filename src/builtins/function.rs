@@ -12,6 +12,7 @@ use crate::parser_keywords::parser_keywords_is_reserved;
 use crate::proc::{InternalJobId, Pid};
 use crate::signal::RawSignal;
 use crate::{err_fmt, err_str, function};
+#[cfg(not(windows))]
 use nix::unistd::getpid;
 use std::sync::Arc;
 
@@ -164,7 +165,10 @@ fn parse_cmd_opts(
                     }
                     e = EventDescription::CallerExit { caller_id };
                 } else if opt == 'p' && woptarg == "%self" {
+                    #[cfg(not(windows))]
                     let pid = Pid::from_nullable_pid_unchecked(getpid());
+                    #[cfg(windows)]
+                    let pid = Pid::new(std::process::id() as i32);
                     e = EventDescription::ProcessExit { pid: Some(pid) };
                 } else {
                     let pid = parse_pid_may_be_zero(streams, cmd, woptarg)?;

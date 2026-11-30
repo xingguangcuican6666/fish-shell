@@ -67,6 +67,7 @@ pub enum AutoloadResult {
 }
 
 #[cfg(test)]
+#[cfg_attr(windows, allow(dead_code))]
 impl AutoloadResult {
     fn is_none(&self) -> bool {
         matches!(self, AutoloadResult::None)
@@ -194,6 +195,7 @@ impl Autoload {
 
     /// Invalidate any underlying cache.
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     fn invalidate_cache(&mut self) {
         self.cache = AutoloadFileCache::with_dirs(self.cache.dirs().to_owned());
     }
@@ -444,7 +446,7 @@ impl AutoloadFileCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{Autoload, AutoloadResult};
     use crate::prelude::*;

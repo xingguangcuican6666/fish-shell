@@ -16,17 +16,30 @@
 //! before calling out to fish script, wildcards, or completions. Note CSI-U protocol prevents
 //! control-C from generating SIGINT, so failing to disable these would prevent cancellation of wildcard
 //! expansion, etc.
+// Many terminal/job-control helpers are Unix-only; the corresponding imports are unused on
+// Windows, so silence unused-import warnings for this module.
+#![allow(unused_imports)]
 
 use super::{
     history_search::{ReaderHistorySearch, SearchMode, smartcase_flags},
     iothreads::{self, Debouncers},
     word_motion::{MoveWordDir, MoveWordStateMachine, MoveWordStyle},
 };
+#[cfg(unix)]
+use crate::fds::make_fd_blocking;
+#[cfg(unix)]
+use crate::global_safety::RelaxedAtomicBool;
+#[cfg(unix)]
+use crate::tty_handoff::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TtyHandoff, XTGETTCAP_QUERY_OS_NAME, deactivate_tty_protocols,
+    get_tty_protocols_active, initialize_tty_protocols,
+};
 use crate::{
     abbrs::{self, abbrs_match},
     ast::{self, Kind, is_same_node},
     builtins::{ErrorCode, STATUS_CMD_ERROR, STATUS_CMD_OK},
-    common::{get_program_name, shell_modes},
+    common::get_program_name,
+    common::shell_modes,
     complete::{
         CompleteFlags, Completion, CompletionList, CompletionRequestOptions, ReplacementScope,
         WantsEscaping, WantsSuffix, WillReplaceToken, complete, complete_load, sort_and_prioritize,
@@ -41,10 +54,9 @@ use crate::{
     exec::exec_subshell,
     expand::{self, ExpandFlags, ExpandResultCode, expand_one, expand_string, expand_tilde},
     fd_readable_set::poll_fd_readable,
-    fds::{make_fd_blocking, wopen_cloexec},
+    fds::wopen_cloexec,
     flog::{flog, flogf},
     function,
-    global_safety::RelaxedAtomicBool,
     highlight::{
         HighlightRole, HighlightSpec, autosuggest_validate_from_history, highlight_shell,
         parse_text_face_for_highlight,
@@ -103,19 +115,18 @@ use crate::{
     tokenizer::{
         TokFlags, TokenType, Tokenizer, quote_end, tok_command, variable_assignment_equals_pos,
     },
-    tty_handoff::{
-        SCROLL_CONTENT_UP_TERMINFO_CODE, TtyHandoff, XTGETTCAP_QUERY_OS_NAME,
-        deactivate_tty_protocols, get_tty_protocols_active, initialize_tty_protocols,
-    },
     wildcard::wildcard_has,
     wutil::{fstat, perror_nix, wstat},
 };
 use assert_matches::assert_matches;
+#[cfg(unix)]
+use fish_common::restore_term_foreground_process_group_for_exit;
 use fish_common::{
-    EscapeFlags, EscapeStringStyle, STDERR_FD, STDIN_FD, STDOUT_FD, ScopeGuard, escape,
-    escape_string, escape_string_with_quote, exit_without_destructors, get_obfuscation_read_char,
-    help_section, restore_term_foreground_process_group_for_exit, write_loop,
+    EscapeFlags, EscapeStringStyle, STDIN_FD, STDOUT_FD, ScopeGuard, escape, escape_string,
+    escape_string_with_quote, get_obfuscation_read_char, help_section, write_loop,
 };
+#[cfg(unix)]
+use fish_common::{STDERR_FD, exit_without_destructors};
 use fish_fallback::{fish_wcwidth, lowercase};
 use fish_feature_flags::FeatureFlag;
 use fish_util::perror;
@@ -125,23 +136,51 @@ use fish_wcstringutil::{
     string_prefixes_string_maybe_case_insensitive,
 };
 use fish_widestring::{ELLIPSIS_CHAR, UTF8_BOM_WCHAR, bytes2wcstring};
-use libc::{
-    _POSIX_VDISABLE, SIGINT, STDIN_FILENO, STDOUT_FILENO, VMIN, VQUIT, VSUSP, VTIME, c_char,
-};
-use nix::{
-    errno::Errno,
-    fcntl,
-    unistd::{self, tcgetpgrp, tcsetpgrp},
-};
+#[cfg(unix)]
+use libc::{_POSIX_VDISABLE, VMIN, VQUIT, VSUSP, VTIME, c_char};
+use libc::{SIGINT, STDIN_FILENO, STDOUT_FILENO};
+#[cfg(unix)]
+use nix::errno::Errno;
+#[cfg(unix)]
+use nix::fcntl;
+#[cfg(unix)]
+use nix::sys::termios::SetArg;
+#[cfg(unix)]
+use nix::unistd::{self, tcgetpgrp, tcsetpgrp};
+#[cfg(unix)]
 use nix::{
     fcntl::OFlag,
     sys::{
         signal::{self, Signal, killpg},
         stat::Mode,
-        termios::{self, SetArg, Termios, tcgetattr, tcsetattr},
+        termios::{self, Termios, tcgetattr, tcsetattr},
     },
     unistd::{Pid as NullablePid, getpgrp, getpid, setpgid},
 };
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as _, BorrowedFd, RawFd};
+#[cfg(unix)]
+const SIGHUP: i32 = libc::SIGHUP;
+// There is no SIGHUP signal on Windows; keep the conventional POSIX number for the
+// synthetic "terminal went away" exit signal.
+#[cfg(windows)]
+const SIGHUP: i32 = 1;
+// Pseudo process ids, used only as an opaque placeholder on Windows.
+#[cfg(windows)]
+#[allow(dead_code)]
+type NullablePid = i32;
+// Windows has no termios: the mode values are empty placeholders (see `crate::common::Termios`).
+#[cfg(windows)]
+use crate::common::Termios;
+// `tty_handoff` is Unix-only, so provide a minimal no-op stand-in on Windows.
+#[cfg(windows)]
+use crate::reader::win_tty::{
+    SCROLL_CONTENT_UP_TERMINFO_CODE, TtyHandoff, XTGETTCAP_QUERY_OS_NAME, deactivate_tty_protocols,
+    get_tty_protocols_active, initialize_tty_protocols,
+};
+
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
 use std::{
     borrow::Cow,
     cell::{LazyCell, OnceCell, UnsafeCell},
@@ -150,7 +189,6 @@ use std::{
     io::BufReader,
     num::NonZeroUsize,
     ops::{ControlFlow, DerefMut, Range},
-    os::fd::{AsRawFd as _, BorrowedFd, RawFd},
     pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock,
@@ -172,17 +210,33 @@ enum ExitState {
 
 static EXIT_STATE: AtomicU8 = AtomicU8::new(ExitState::None as u8);
 
+#[cfg(unix)]
 fn zeroed_termios() -> Termios {
     let termios: libc::termios = unsafe { std::mem::zeroed() };
     termios.into()
 }
 
+#[cfg(windows)]
+fn zeroed_termios() -> Termios {
+    crate::win32::RawConsoleMode::new()
+}
+
 pub static SHELL_MODES: LazyLock<Mutex<Termios>> = LazyLock::new(|| Mutex::new(zeroed_termios()));
 
 /// The valid terminal modes on startup.
+#[cfg(unix)]
 static TERMINAL_MODE_ON_STARTUP: OnceLock<libc::termios> = OnceLock::new();
+#[cfg(windows)]
+static TERMINAL_MODE_ON_STARTUP: OnceLock<Termios> = OnceLock::new();
+
+/// The console input/output modes fish found when it started, so they can be given back.
+///
+/// Set by `reader_init`; `None` when stdin is not a console (so there is nothing to restore).
+#[cfg(windows)]
+static CONSOLE_MODE_ON_STARTUP: Mutex<Option<crate::win32::RawConsoleMode>> = Mutex::new(None);
 
 /// Mode we use to execute programs.
+#[cfg_attr(windows, allow(dead_code))]
 static TTY_MODES_FOR_EXTERNAL_CMDS: LazyLock<Mutex<Termios>> =
     LazyLock::new(|| Mutex::new(zeroed_termios()));
 
@@ -198,7 +252,13 @@ static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 // Get the terminal mode on startup.
+#[cfg(unix)]
 pub fn get_terminal_mode_on_startup() -> Option<&'static libc::termios> {
+    TERMINAL_MODE_ON_STARTUP.get()
+}
+
+#[cfg(windows)]
+pub fn get_terminal_mode_on_startup() -> Option<&'static Termios> {
     TERMINAL_MODE_ON_STARTUP.get()
 }
 
@@ -213,6 +273,7 @@ fn commandline_state_snapshot() -> MutexGuard<'static, CommandlineState> {
 /// background threads to notice it and skip doing work that they would otherwise have to do.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(unix)]
 fn redirect_tty_after_sighup() {
     use std::fs::OpenOptions;
 
@@ -235,16 +296,27 @@ fn redirect_tty_after_sighup() {
 }
 
 fn querying_allowed(vars: &dyn Environment) -> bool {
-    fish_feature_flags::feature_test(FeatureFlag::QueryTerm)
-        && !is_dumb()
-        && {
-            // TODO(term-workaround)
-            vars.get(MIDNIGHT_COMMANDER_SID).is_none()
-        }
-        && {
-            // Could use /dev/tty in future.
-            isatty(STDOUT_FILENO)
-        }
+    // The Windows console answers some of these queries but not the interesting ones (kitty
+    // keyboard, XTGETTCAP, background color). A console that answers none of them would make fish
+    // stall for the full query timeout at startup, so the probe is skipped entirely there.
+    #[cfg(windows)]
+    {
+        let _ = vars;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        fish_feature_flags::feature_test(FeatureFlag::QueryTerm)
+            && !is_dumb()
+            && {
+                // TODO(term-workaround)
+                vars.get(MIDNIGHT_COMMANDER_SID).is_none()
+            }
+            && {
+                // Could use /dev/tty in future.
+                isatty(STDOUT_FILENO)
+            }
+    }
 }
 
 pub struct TerminalInitResult {
@@ -289,7 +361,7 @@ pub fn terminal_init(vars: &dyn Environment, inputfd: RawFd) -> TerminalInitResu
         use ImplicitEvent::{CheckExit, Eof};
         use QueryResultEvent::*;
         match input_queue.readch() {
-            Implicit(Eof) => signal_safe_reader_set_exit_signal(libc::SIGHUP),
+            Implicit(Eof) => signal_safe_reader_set_exit_signal(SIGHUP),
             Implicit(CheckExit) => {}
             CharEvent::QueryResult(Response(QueryResponse::PrimaryDeviceAttribute)) => {
                 break;
@@ -906,7 +978,8 @@ fn read_i(parser: &mut Parser) {
 
     // If we got SIGHUP, ensure the tty is redirected and release tty handoff without
     // trying to muck with protocols. SIGTERM does not redirect; the terminal is still valid.
-    if reader_exit_signal() == libc::SIGHUP {
+    if reader_exit_signal() == SIGHUP {
+        #[cfg(unix)]
         redirect_tty_after_sighup();
     }
 
@@ -923,6 +996,7 @@ fn read_i(parser: &mut Parser) {
 /// Read non-interactively.  Read input from stdin without displaying the prompt, using syntax
 /// highlighting. This is used for reading scripts and init files.
 /// The file is not closed.
+#[cfg(not(windows))]
 fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
     let md = match fstat(fd) {
         Ok(md) => md,
@@ -939,6 +1013,7 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
     // XXX: This can be triggered spuriously, so we'll not do that for stdin.
     // This can be seen e.g. with node's "spawn" api.
     if fd != STDIN_FILENO && md.is_dir() {
+        #[cfg(unix)]
         flog!(
             error,
             wgettext_fmt!("Unable to read input file: %s", Errno::EISDIR.desc())
@@ -979,9 +1054,40 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
         }
     }
 
-    let mut s = bytes2wcstring(&fd_contents);
+    eval_read_input(parser, fd_contents, io)
+}
 
+/// Read non-interactively on Windows.
+///
+/// Windows handles (console, pipes, redirected files) do not all support `fstat`, and reading from
+/// a handle may return `ERROR_BROKEN_PIPE` at EOF, so this simply reads until EOF.
+#[cfg(windows)]
+fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
+    let mut fd_contents = Vec::new();
+    loop {
+        let mut buff = [0_u8; 4096];
+        match fish_sys::read_blocked(fd, &mut buff) {
+            Ok(0) => break,
+            Ok(amt) => fd_contents.extend_from_slice(&buff[..amt]),
+            Err(fish_sys::Error::EINTR) => continue,
+            Err(err) => {
+                flog!(error, wgettext_fmt!("Unable to read input file: %s", err));
+                return Err(STATUS_CMD_ERROR);
+            }
+        }
+    }
+    eval_read_input(parser, fd_contents, io)
+}
+
+/// Decode the bytes read by `read_ni` and evaluate them.
+fn eval_read_input(
+    parser: &mut Parser,
+    mut fd_contents: Vec<u8>,
+    io: &IoChain,
+) -> Result<(), ErrorCode> {
+    let mut s = bytes2wcstring(&fd_contents);
     // Eagerly deallocate to save memory.
+    fd_contents.clear();
     drop(fd_contents);
 
     // Swallow a BOM (issue #1518).
@@ -998,6 +1104,7 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
     }
 }
 
+#[cfg(unix)]
 const FLOW_CONTROL_FLAGS: termios::InputFlags = {
     use termios::InputFlags;
     InputFlags::IXON.union(InputFlags::IXOFF)
@@ -1006,6 +1113,11 @@ const FLOW_CONTROL_FLAGS: termios::InputFlags = {
 /// Initialize the reader.
 pub fn reader_init(will_restore_foreground_pgroup: bool) {
     assert_is_main_thread();
+    #[cfg(windows)]
+    let _ = will_restore_foreground_pgroup;
+    #[cfg(windows)]
+    let terminal_mode_on_startup = zeroed_termios();
+    #[cfg(unix)]
     let terminal_mode_on_startup = match tcgetattr(STDIN_FD) {
         Ok(modes) => {
             // Save the initial terminal mode.
@@ -1023,46 +1135,73 @@ pub fn reader_init(will_restore_foreground_pgroup: bool) {
         .map_err(|_| ())
         .unwrap();
 
-    // Set the mode used for program execution, initialized to the current mode.
-    let mut external_modes = terminal_mode_on_startup;
-    term_fix_external_modes(&mut external_modes);
-
-    // Disable flow control by default.
-    external_modes.input_flags &= !FLOW_CONTROL_FLAGS;
-
-    // Set the mode used for the terminal, initialized to the current mode.
+    #[cfg(unix)]
     {
-        let mut shell_modes = shell_modes();
-        *shell_modes = external_modes.clone();
-        term_fix_shell_modes(&mut shell_modes);
+        // Set the mode used for program execution, initialized to the current mode.
+        let mut external_modes = terminal_mode_on_startup;
+        term_fix_external_modes(&mut external_modes);
+
+        // Disable flow control by default.
+        external_modes.input_flags &= !FLOW_CONTROL_FLAGS;
+
+        // Set the mode used for the terminal, initialized to the current mode.
+        {
+            let mut shell_modes = shell_modes();
+            *shell_modes = external_modes.clone();
+            term_fix_shell_modes(&mut shell_modes);
+        }
+
+        *TTY_MODES_FOR_EXTERNAL_CMDS.lock().unwrap() = external_modes;
+
+        // Set up our fixed terminal modes once,
+        // so we don't get flow control just because we inherited it.
+        if is_interactive_session() && tcgetpgrp(STDIN_FD) == Ok(getpgrp()) {
+            term_donate(/*quiet=*/ true);
+        }
     }
-
-    *TTY_MODES_FOR_EXTERNAL_CMDS.lock().unwrap() = external_modes;
-
-    // Set up our fixed terminal modes once,
-    // so we don't get flow control just because we inherited it.
-    if is_interactive_session() && tcgetpgrp(STDIN_FD) == Ok(getpgrp()) {
-        term_donate(/*quiet=*/ true);
+    #[cfg(windows)]
+    {
+        let _ = terminal_mode_on_startup;
+        if is_interactive_session() && fish_sys::isatty(0) {
+            // Remember the modes the console had before fish touched them.
+            *CONSOLE_MODE_ON_STARTUP.lock().unwrap() = Some(crate::win32::snapshot_console_mode());
+        }
     }
 }
 
 pub fn reader_deinit(restore_foreground_pgroup: bool) {
     restore_term_mode();
+    #[cfg(unix)]
     deactivate_tty_protocols();
+    #[cfg(unix)]
     if restore_foreground_pgroup {
         restore_term_foreground_process_group_for_exit();
     }
+    #[cfg(windows)]
+    let _ = restore_foreground_pgroup;
 }
 
 /// Restore the term mode if we own the terminal and are interactive (#8705).
 /// It's important we do this before restore_foreground_process_group,
 /// otherwise we won't think we own the terminal.
 pub fn restore_term_mode() {
-    if !is_interactive_session() || tcgetpgrp(STDIN_FD) != Ok(getpgrp()) {
-        return;
+    #[cfg(windows)]
+    {
+        if !is_interactive_session() {
+            return;
+        }
+        if let Some(snapshot) = *CONSOLE_MODE_ON_STARTUP.lock().unwrap() {
+            crate::win32::restore_console_mode(snapshot);
+        }
     }
-    if let Some(modes) = get_terminal_mode_on_startup() {
-        unsafe { libc::tcsetattr(STDIN_FILENO, libc::TCSANOW, modes) };
+    #[cfg(unix)]
+    {
+        if !is_interactive_session() || tcgetpgrp(STDIN_FD) != Ok(getpgrp()) {
+            return;
+        }
+        if let Some(modes) = get_terminal_mode_on_startup() {
+            unsafe { libc::tcsetattr(STDIN_FILENO, libc::TCSANOW, modes) };
+        }
     }
 }
 
@@ -2649,7 +2788,12 @@ impl<'a> Reader<'a> {
         // Emit a newline so that the output is on the line after the command.
         // But do not emit a newline if the cursor has wrapped onto a new line all its own - see #6826.
         if !self.screen.cursor_is_wrapped_to_own_line() {
-            _ = unistd::write(STDOUT_FD, b"\n");
+            #[cfg(unix)]
+            {
+                _ = unistd::write(STDOUT_FD, b"\n");
+            }
+            #[cfg(windows)]
+            write_loop(&STDOUT_FILENO, b"\n").ok();
         }
 
         // HACK: If stdin isn't the same terminal as stdout, we just moved the cursor.
@@ -2668,6 +2812,7 @@ impl<'a> Reader<'a> {
         if EXIT_STATE.load(Ordering::Relaxed) != ExitState::FinishedHandlers as u8 {
             // The order of the two conditions below is important. Try to restore the mode
             // in all cases, but only complain if interactive.
+            #[cfg(unix)]
             if let Some(old_modes) = old_modes {
                 if let Err(err) = tcsetattr(
                     unsafe { BorrowedFd::borrow_raw(self.conf.inputfd) },
@@ -2678,6 +2823,10 @@ impl<'a> Reader<'a> {
                         perror_nix("tcsetattr", err);
                     }
                 }
+            }
+            #[cfg(windows)]
+            if let Some(old_modes) = old_modes {
+                term_restore_modes(old_modes);
             }
             Outputter::stdoutput().borrow_mut().reset_text_face();
         }
@@ -2894,7 +3043,7 @@ impl<'a> Reader<'a> {
             CharEvent::Implicit(implicit_event) => {
                 use ImplicitEvent::*;
                 match implicit_event {
-                    Eof => signal_safe_reader_set_exit_signal(libc::SIGHUP),
+                    Eof => signal_safe_reader_set_exit_signal(SIGHUP),
                     CheckExit => (),
                     FocusIn => {
                         event::fire_generic(self.parser, L!("fish_focus_in").to_owned(), vec![]);
@@ -4745,6 +4894,69 @@ impl ReaderData {
     }
 }
 
+// Windows has no termios. There are two console modes instead: an "external" one where the
+// console does its usual line editing and echo, and fish's own raw mode (`win32::set_raw_console_mode`
+// / `restore_console_mode`). The termios-shaped stubs below map onto those two.
+
+/// The console modes are owned by Windows, not settable by the foreground program, so there is
+/// nothing to copy back.
+#[cfg(windows)]
+pub fn term_copy_modes() {}
+
+/// Put the console into fish's raw mode.
+#[cfg(windows)]
+pub fn set_shell_modes(fd: RawFd, whence: &str) -> bool {
+    if !fish_sys::isatty(fd) {
+        // Not a console: there are no modes to set, and treating this as success matches what
+        // fish does when it reads from a redirected stdin.
+        return true;
+    }
+    crate::win32::set_raw_console_mode(false);
+    crate::flogf!(reader, "set console raw mode (%s)", whence);
+    true
+}
+
+/// Set fish's raw mode for the duration of a read, remembering the current modes.
+///
+/// Returns the snapshot `readline` restores afterwards, or `None` when stdin is not a console
+/// (mirroring the Unix version, which returns `None` if `tcgetattr` fails).
+#[cfg(windows)]
+pub fn set_shell_modes_temporarily(inputfd: RawFd) -> Option<Termios> {
+    if !fish_sys::isatty(inputfd) {
+        return None;
+    }
+    let snapshot = crate::win32::snapshot_console_mode();
+    crate::win32::set_raw_console_mode(false);
+    Some(snapshot)
+}
+
+/// Give the console the modes captured by `set_shell_modes_temporarily`.
+#[cfg(windows)]
+fn term_restore_modes(modes: Termios) {
+    crate::win32::restore_console_mode(modes);
+}
+
+/// Grab control of terminal: back to fish's raw mode.
+#[cfg(windows)]
+fn term_steal(copy_modes: bool) {
+    if copy_modes {
+        term_copy_modes();
+    }
+    set_shell_modes(STDIN_FD, "shell");
+    signal_safe_termsize_invalidate_tty();
+}
+
+/// Initialize data for interactive use. There is no tty ownership or job control to set up, but
+/// the console does need its raw input/output modes turned on.
+#[cfg(windows)]
+fn reader_interactive_init() {
+    assert_is_main_thread();
+    signal_set_handlers_once(true);
+    set_shell_modes(STDIN_FD, "interactive init");
+    signal_safe_termsize_invalidate_tty();
+}
+
+#[cfg(unix)]
 // Turning off OPOST or ONLCR breaks output (staircase effect), we don't allow it.
 // See #7133.
 fn term_fix_oflag(modes: &mut Termios) {
@@ -4757,6 +4969,7 @@ fn term_fix_oflag(modes: &mut Termios) {
     };
 }
 
+#[cfg(unix)]
 /// Restore terminal settings we care about, to prevent a broken shell.
 fn term_fix_shell_modes(modes: &mut Termios) {
     modes.input_flags &= {
@@ -4793,6 +5006,7 @@ fn term_fix_shell_modes(modes: &mut Termios) {
     c_cc[VQUIT] = disabling_char;
 }
 
+#[cfg(unix)]
 fn term_fix_external_modes(modes: &mut Termios) {
     term_fix_oflag(modes);
     // These cause other ridiculous behaviors like input not being shown.
@@ -4812,6 +5026,7 @@ fn term_fix_external_modes(modes: &mut Termios) {
     };
 }
 
+#[cfg(unix)]
 /// Give up control of terminal.
 fn term_donate(quiet: bool /* = false */) {
     loop {
@@ -4837,6 +5052,7 @@ fn term_donate(quiet: bool /* = false */) {
     }
 }
 
+#[cfg(unix)]
 /// Copy the (potentially changed) terminal modes and use them from now on.
 pub fn term_copy_modes() {
     let mut external_modes = tcgetattr(STDIN_FD).unwrap_or_else(|_| zeroed_termios());
@@ -4852,6 +5068,7 @@ pub fn term_copy_modes() {
         (shell_modes.input_flags & !FLOW_CONTROL_FLAGS) | external_flow_control;
 }
 
+#[cfg(unix)]
 pub fn set_shell_modes(fd: RawFd, whence: &str) -> bool {
     loop {
         match tcsetattr(
@@ -4873,6 +5090,7 @@ pub fn set_shell_modes(fd: RawFd, whence: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub fn set_shell_modes_temporarily(inputfd: RawFd) -> Option<Termios> {
     // It may happen that a command we ran when job control was disabled nevertheless stole the tty
     // from us. In that case when we read from our fd, it will trigger SIGTTIN. So just
@@ -4889,6 +5107,7 @@ pub fn set_shell_modes_temporarily(inputfd: RawFd) -> Option<Termios> {
 }
 
 /// Grab control of terminal.
+#[cfg(unix)]
 fn term_steal(copy_modes: bool) {
     if copy_modes {
         term_copy_modes();
@@ -4899,9 +5118,21 @@ fn term_steal(copy_modes: bool) {
 
 // Ensure that fish owns the terminal, possibly waiting. If we cannot acquire the terminal, then
 // report an error and exit.
+#[cfg_attr(windows, allow(dead_code))]
 fn acquire_tty_or_exit(shell_pgid: NullablePid) {
     assert_is_main_thread();
+    #[cfg(windows)]
+    {
+        // Windows has no controlling-terminal ownership by process groups: nothing to acquire.
+        let _ = shell_pgid;
+        return;
+    }
+    #[cfg(unix)]
+    acquire_tty_or_exit_unix(shell_pgid);
+}
 
+#[cfg(unix)]
+fn acquire_tty_or_exit_unix(shell_pgid: NullablePid) {
     // Check if we are in control of the terminal, so that we don't do semi-expensive things like
     // reset signal handlers unless we really have to, which we often don't.
     // Common case.
@@ -4963,13 +5194,13 @@ fn acquire_tty_or_exit(shell_pgid: NullablePid) {
                 warning,
                 wgettext!("No TTY for interactive shell (tcgetpgrp failed)")
             );
-            perror("setpgid");
+            perror("setpgid", Errno::last());
             exit_without_destructors(1);
         }
         if owner == Ok(shell_pgid) {
             break; // success
         } else {
-            if check_for_orphaned_process(loop_count, shell_pgid) {
+            if check_for_orphaned_process(loop_count, Some(shell_pgid)) {
                 // We're orphaned, so we just die. Another sad statistic.
                 let pid = getpid();
                 flog!(
@@ -4991,6 +5222,7 @@ fn acquire_tty_or_exit(shell_pgid: NullablePid) {
     }
 }
 
+#[cfg(unix)]
 /// Initialize data for interactive use.
 fn reader_interactive_init() {
     assert_is_main_thread();
@@ -6345,12 +6577,15 @@ fn command_only_affects_rendering(c: ReadlineCmd) -> bool {
 
 /// Return true if we believe ourselves to be orphaned. loop_count is how many times we've tried to
 /// stop ourselves via SIGGTIN.
-fn check_for_orphaned_process(loop_count: usize, shell_pgid: NullablePid) -> bool {
+#[cfg(unix)]
+fn check_for_orphaned_process(loop_count: usize, shell_pgid: Option<NullablePid>) -> bool {
     let mut we_think_we_are_orphaned = false;
     // Try kill-0'ing the process whose pid corresponds to our process group ID. It's possible this
     // will fail because we don't have permission to signal it. But more likely it will fail because
     // it no longer exists, and we are orphaned.
-    if loop_count % 64 == 0 && signal::kill(shell_pgid, None) == Err(Errno::ESRCH) {
+    if loop_count % 64 == 0
+        && shell_pgid.is_some_and(|pid| signal::kill(pid, None) == Err(Errno::ESRCH))
+    {
         we_think_we_are_orphaned = true;
     }
 
@@ -6362,7 +6597,7 @@ fn check_for_orphaned_process(loop_count: usize, shell_pgid: NullablePid) -> boo
         }
         let tty = unsafe { ctermid(std::ptr::null_mut()) };
         if tty.is_null() {
-            perror("ctermid");
+            perror("ctermid", Errno::last());
             exit_without_destructors(1);
         }
         let tty = unsafe { CStr::from_ptr(tty) };
@@ -6411,7 +6646,12 @@ fn reader_run_command(parser: &mut Parser, cmd: &wstr) -> EvalRes {
     Outputter::stdoutput()
         .borrow_mut()
         .set_text_face(TextFace::terminal_default());
+    // Hand the console back to its normal line editing, but leave output in VT mode: fish keeps
+    // drawing (prompts, pager) while the command runs.
+    #[cfg(unix)]
     term_donate(false);
+    #[cfg(windows)]
+    crate::win32::set_cooked_console_input();
 
     let time_before = Instant::now();
     let eval_res = parser.eval(cmd, &IoChain::new());
@@ -6483,7 +6723,11 @@ impl<'a> Reader<'a> {
         let mut path = var.map_or_else(|| L!("~/.bash_history").to_owned(), |var| var.as_string());
         expand_tilde(&mut path, self.vars());
 
-        let Ok(file) = wopen_cloexec(&path, OFlag::O_RDONLY, Mode::empty()) else {
+        #[cfg(unix)]
+        let open_flags = (OFlag::O_RDONLY, Mode::empty());
+        #[cfg(windows)]
+        let open_flags = (fish_sys::OFlag::O_RDONLY, fish_sys::Mode::empty());
+        let Ok(file) = wopen_cloexec(&path, open_flags.0, open_flags.1) else {
             return;
         };
         self.history.populate_from_bash(BufReader::new(file));

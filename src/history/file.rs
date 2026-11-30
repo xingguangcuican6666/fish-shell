@@ -11,9 +11,12 @@ use crate::{
     wutil::FileId,
 };
 use fish_widestring::wcs2bytes;
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::mman::{MapFlags, ProtFlags};
 use std::num::NonZeroUsize;
+#[cfg(unix)]
 use std::ptr::NonNull;
 use std::{
     fs::File,
@@ -30,72 +33,115 @@ pub enum HistoryFileType {
     Fish2_0, // YAML-style format
 }
 
-/// A type wrapping up the logic around mmap and munmap.
-struct MmapRegion {
-    ptr: NonNull<u8>,
-    len: NonZeroUsize,
-}
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        // MMAP-based implementation.
 
-impl MmapRegion {
-    /// Map a region `[0, len)` from a locked file.
-    pub fn map_file(file: &File, len: NonZeroUsize) -> nix::Result<Self> {
-        let ptr = unsafe {
-            nix::sys::mman::mmap(
-                None,
-                len,
-                ProtFlags::PROT_READ,
-                MapFlags::MAP_PRIVATE,
-                file,
-                0,
-            )
-        }?;
+        /// A type wrapping up the logic around mmap and munmap.
+        struct MmapRegion {
+            ptr: NonNull<u8>,
+            len: NonZeroUsize,
+        }
 
-        Ok(Self {
-            ptr: ptr.cast(),
-            len,
-        })
-    }
+        impl MmapRegion {
+            /// Map a region `[0, len)` from a locked file.
+            pub fn map_file(file: &File, len: NonZeroUsize) -> nix::Result<Self> {
+                let ptr = unsafe {
+                    nix::sys::mman::mmap(
+                        None,
+                        len,
+                        ProtFlags::PROT_READ,
+                        MapFlags::MAP_PRIVATE,
+                        file,
+                        0,
+                    )
+                }?;
 
-    /// Map anonymous memory of a given length.
-    pub fn map_anon(len: NonZeroUsize) -> nix::Result<Self> {
-        let ptr = unsafe {
-            nix::sys::mman::mmap_anonymous(
-                None,
-                len,
-                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
-                MapFlags::MAP_PRIVATE,
-            )
-        }?;
+                Ok(Self {
+                    ptr: ptr.cast(),
+                    len,
+                })
+            }
 
-        Ok(Self {
-            ptr: ptr.cast(),
-            len,
-        })
-    }
-}
+            /// Map anonymous memory of a given length.
+            pub fn map_anon(len: NonZeroUsize) -> nix::Result<Self> {
+                let ptr = unsafe {
+                    nix::sys::mman::mmap_anonymous(
+                        None,
+                        len,
+                        ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                        MapFlags::MAP_PRIVATE,
+                    )
+                }?;
 
-// SAFETY: MmapRegion has exclusive mutable access to the region
-unsafe impl Send for MmapRegion {}
-// SAFETY: MmapRegion does not offer interior mutability
-unsafe impl Sync for MmapRegion {}
+                Ok(Self {
+                    ptr: ptr.cast(),
+                    len,
+                })
+            }
+        }
 
-impl Deref for MmapRegion {
-    type Target = [u8];
+        // SAFETY: MmapRegion has exclusive mutable access to the region
+        unsafe impl Send for MmapRegion {}
+        // SAFETY: MmapRegion does not offer interior mutability
+        unsafe impl Sync for MmapRegion {}
 
-    fn deref(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len.get()) }
-    }
-}
+        impl Deref for MmapRegion {
+            type Target = [u8];
 
-impl DerefMut for MmapRegion {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len.get()) }
-    }
-}
+            fn deref(&self) -> &[u8] {
+                unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len.get()) }
+            }
+        }
 
-impl Drop for MmapRegion {
-    fn drop(&mut self) {
-        _ = unsafe { nix::sys::mman::munmap(self.ptr.cast(), self.len.get()) };
+        impl DerefMut for MmapRegion {
+            fn deref_mut(&mut self) -> &mut [u8] {
+                unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len.get()) }
+            }
+        }
+
+        impl Drop for MmapRegion {
+            fn drop(&mut self) {
+                _ = unsafe { nix::sys::mman::munmap(self.ptr.cast(), self.len.get()) };
+            }
+        }
+    } else {
+        // No mmap on Windows; the file is simply read into a Vec.
+
+        /// A byte buffer standing in for a memory-mapped region.
+        struct MmapRegion {
+            data: Vec<u8>,
+        }
+
+        impl MmapRegion {
+            /// Read the whole file into memory.
+            pub fn map_file(mut file: &File, len: NonZeroUsize) -> std::io::Result<Self> {
+                let mut data = vec![0_u8; len.get()];
+                file.read_exact(&mut data)?;
+                Ok(Self { data })
+            }
+
+            /// Allocate zeroed memory of a given length.
+            pub fn map_anon(len: NonZeroUsize) -> std::io::Result<Self> {
+                Ok(Self {
+                    data: vec![0_u8; len.get()],
+                })
+            }
+        }
+
+        impl Deref for MmapRegion {
+            type Target = [u8];
+
+            fn deref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+
+        impl DerefMut for MmapRegion {
+            fn deref_mut(&mut self) -> &mut [u8] {
+                &mut self.data
+            }
+        }
     }
 }
 
@@ -132,6 +178,7 @@ impl RawHistoryFile {
             match MmapRegion::map_file(history_file, len) {
                 Ok(region) => region,
                 Err(err) => {
+                    #[cfg(unix)]
                     if err == Errno::ENODEV {
                         // Our mmap failed with ENODEV, which means the underlying
                         // filesystem does not support mapping.
@@ -139,6 +186,11 @@ impl RawHistoryFile {
                         map_anon(history_file, len)?
                     } else {
                         return Err(std::io::Error::from(err));
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = err;
+                        map_anon(history_file, len)?
                     }
                 }
             }

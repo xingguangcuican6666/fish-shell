@@ -1,4 +1,11 @@
+#[cfg(unix)]
 use libc::c_int;
+#[cfg(windows)]
+#[allow(non_camel_case_types)]
+type c_int = i32;
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
+#[cfg(unix)]
 use std::os::unix::prelude::*;
 use std::time::Duration;
 
@@ -125,12 +132,12 @@ impl FdReadableSet {
     }
 }
 
-#[cfg(not(apple))]
+#[cfg(all(not(apple), unix))]
 pub struct FdReadableSet {
     pollfds_: Vec<libc::pollfd>,
 }
 
-#[cfg(not(apple))]
+#[cfg(all(not(apple), unix))]
 impl FdReadableSet {
     /// Construct an empty set.
     pub fn new() -> FdReadableSet {
@@ -219,6 +226,131 @@ impl FdReadableSet {
 
     /// Check if a single fd is readable, without blocking.
     /// Return true if readable, false if not.
+    pub fn poll_fd_readable(fd: RawFd) -> bool {
+        Self::is_fd_readable(fd, Timeout::ZERO)
+    }
+}
+
+/// Windows has no `poll()`. Each fd is a pseudo-fd backed by a single waitable handle (a pipe or a
+/// console), so "readable" means "the handle is signalled". Timeouts are split across the set:
+/// wait with the full timeout on the first fd, then poll the rest with a zero timeout. Returns the
+/// number of readable fds, or -1 on error, mirroring `poll()`'s return value.
+#[cfg(windows)]
+pub struct FdReadableSet {
+    fds: Vec<RawFd>,
+    readable: Vec<bool>,
+}
+
+#[cfg(windows)]
+impl FdReadableSet {
+    /// Construct an empty set.
+    pub fn new() -> FdReadableSet {
+        FdReadableSet {
+            fds: Vec::new(),
+            readable: Vec::new(),
+        }
+    }
+
+    /// Reset back to an empty set.
+    pub fn clear(&mut self) {
+        self.fds.clear();
+        self.readable.clear();
+    }
+
+    /// Add an fd to the set. The fd is ignored if negative or already present.
+    pub fn add(&mut self, fd: RawFd) {
+        if fd < 0 {
+            return;
+        }
+        let pos = match self.fds.binary_search(&fd) {
+            Ok(_) => return,
+            Err(pos) => pos,
+        };
+        self.fds.insert(pos, fd);
+        self.readable.insert(pos, false);
+    }
+
+    /// Returns `true` if `fd` was readable at the last `check_readable()`, or is readable now.
+    pub fn test(&self, fd: RawFd) -> bool {
+        if let Ok(pos) = self.fds.binary_search(&fd) {
+            if self.readable[pos] {
+                return true;
+            }
+            return Self::probe(fd);
+        }
+        false
+    }
+
+    fn probe(fd: RawFd) -> bool {
+        fish_sys::wait_readable(fd, 0).unwrap_or(false)
+    }
+
+    /// Wait for any fd in the set to become readable. Destructively records the results.
+    /// Returns the number of readable fds, or -1 on error.
+    pub fn check_readable(&mut self, timeout: Timeout) -> c_int {
+        if self.fds.is_empty() {
+            return 0;
+        }
+        let deadline = match timeout {
+            Timeout::Forever => None,
+            Timeout::Duration(d) => Some(d),
+        };
+        // First, block on whichever fd is registered first. Windows console events (Ctrl-C) are
+        // delivered on a separate thread and only reach the topic monitor when the main thread
+        // dispatches them, so wait in slices and give the handler a chance to run.
+        let first = self.fds[0];
+        let mut remaining = deadline.map(|d| d.as_millis());
+        let first_ready = loop {
+            let slice = match remaining {
+                None => u32::MAX,
+                Some(ms) => ms.min(50).min(u32::MAX as u128 - 1) as u32,
+            };
+            let start = std::time::Instant::now();
+            if fish_sys::wait_readable(first, slice).unwrap_or(false) {
+                break true;
+            }
+            if crate::signal::signal_dispatch_pending() {
+                // Cancelled: report "nothing readable" and let the caller check its checker.
+                break false;
+            }
+            match &mut remaining {
+                None => {}
+                Some(ms) => {
+                    let elapsed = start.elapsed().as_millis();
+                    if *ms <= elapsed {
+                        break false;
+                    }
+                    *ms -= elapsed;
+                }
+            }
+        };
+        if !first_ready {
+            // Timeout expired with nothing ready.
+            self.readable.iter_mut().for_each(|r| *r = false);
+            return 0;
+        }
+        let mut count = 0;
+        for (i, &fd) in self.fds.iter().enumerate() {
+            let ready = Self::probe(fd);
+            self.readable[i] = ready;
+            count += i32::from(ready);
+        }
+        count
+    }
+
+    /// Check if a single fd is readable, with a given timeout.
+    pub fn is_fd_readable(fd: RawFd, timeout: Timeout) -> bool {
+        if fd < 0 {
+            return false;
+        }
+        let wait = match timeout {
+            Timeout::Forever => u32::MAX,
+            Timeout::Duration(d) => d.as_millis().min(u32::MAX as u128 - 1) as u32,
+        };
+        fish_sys::wait_readable(fd, wait).unwrap_or(false)
+    }
+
+    /// Check if a single fd is readable, without blocking.
     pub fn poll_fd_readable(fd: RawFd) -> bool {
         Self::is_fd_readable(fd, Timeout::ZERO)
     }

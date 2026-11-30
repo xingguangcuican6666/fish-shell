@@ -60,11 +60,11 @@ pub fn string_prefixes_string_maybe_case_insensitive(
     })(proposed_prefix, value)
 }
 
-/// Remove the optional executable extension if there is one
-/// Always returns None on non-Cygwin platforms
+/// Remove the optional executable extension if there is one.
+/// Always returns None on platforms without executable extensions (not Cygwin/Windows).
 pub fn strip_executable_suffix(path: &wstr) -> Option<&wstr> {
     const DOT_EXE: &wstr = L!(".exe");
-    (cfg!(cygwin) && { string_suffixes_string_case_insensitive(DOT_EXE, path) })
+    (cfg!(any(cygwin, windows)) && { string_suffixes_string_case_insensitive(DOT_EXE, path) })
         .then(|| &path[..path.len() - DOT_EXE.len()])
 }
 

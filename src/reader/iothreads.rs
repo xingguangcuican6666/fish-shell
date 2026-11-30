@@ -4,6 +4,9 @@
 use super::{Reader, reader};
 use crate::fd_monitor::FdEventSignaller;
 use crate::threads::{Debounce, ThreadPool};
+#[cfg(windows)]
+use fish_sys::fd::RawFd;
+#[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::time::Duration;

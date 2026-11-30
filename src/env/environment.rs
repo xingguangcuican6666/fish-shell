@@ -1,13 +1,15 @@
 use super::r#impl::environment::{
     EnvMutex, EnvScopedImpl, EnvStackImpl, ModResult, UVAR_SCOPE_IS_GLOBAL, colon_split, uvars,
 };
+#[cfg(unix)]
+use crate::env::config_paths::PREFIX;
+#[cfg(windows)]
+use crate::wutil::normalize_path;
 use crate::{
     abbrs::{Abbreviation, Position, abbrs_get_set},
     builtins::{BuiltinResult, SUCCESS},
     env::{
-        EnvMode, EnvSetMode, EnvVar, Statuses,
-        config_paths::{ConfigPaths, PREFIX},
-        r#impl::is_electric_var,
+        EnvMode, EnvSetMode, EnvVar, Statuses, config_paths::ConfigPaths, r#impl::is_electric_var,
     },
     env_dispatch::{VarChangeMilieu, env_dispatch_init, env_dispatch_var_change},
     err_fmt,
@@ -30,15 +32,17 @@ use crate::{
 };
 use fish_common::{UnescapeStringStyle, assert_send, unescape_string};
 use fish_wcstringutil::join_strings;
-use fish_widestring::{cstr2wcstring, osstr2wcstring, str2wcstring};
+#[cfg(unix)]
+use fish_widestring::cstr2wcstring;
+use fish_widestring::{osstr2wcstring, str2wcstring};
 use libc::c_int;
+#[cfg(unix)]
 use nix::{
     NixPath as _,
     unistd::{Uid, User, gethostname, getpid},
 };
 use std::{
     collections::HashMap,
-    ffi::CStr,
     path::PathBuf,
     sync::{Arc, LazyLock, OnceLock},
 };
@@ -383,6 +387,13 @@ impl EnvStack {
         }
     }
 
+    /// Returns the exported variables as `(name, value)` pairs, for the Windows environment block.
+    #[cfg(windows)]
+    pub fn export_pairs(&self) -> Vec<(WString, WString)> {
+        self.inner
+            .with_lock(|imp, lock| imp.base.export_pairs(lock))
+    }
+
     /// Returns an array containing all exported variables in a format suitable for execv.
     pub fn export_array(&self) -> Arc<OwningNullTerminatedArray> {
         self.inner
@@ -501,7 +512,28 @@ pub(super) const FISH_CONFIG_DIR: &wstr = L!("__fish_config_dir");
 pub(super) const FISH_USER_DATA_DIR: &wstr = L!("__fish_user_data_dir");
 pub(super) const FISH_CACHE_DIR: &wstr = L!("__fish_cache_dir");
 
+/// Windows: fill $USER and $HOME from the process environment. Windows ACLs name accounts by
+/// SID, not uid, so there is no passwd lookup to do.
+#[cfg(windows)]
+fn setup_user(global_exported_mode: EnvSetMode, vars: &EnvStack) {
+    if vars.get_unless_empty(L!("USER")).is_none() {
+        if let Some(user) = std::env::var_os("USERNAME") {
+            vars.set_one(L!("USER"), global_exported_mode, osstr2wcstring(user));
+        }
+    }
+    if vars.get_unless_empty(L!("HOME")).is_none() {
+        // $HOME is presented in fish's virtual-root form, e.g. `C:\Users\me` -> `/c/users/me`.
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home = fish_sys::path::from_native(&osstr2wcstring(home));
+            vars.set_one(L!("HOME"), global_exported_mode, home);
+        } else {
+            vars.set_empty(L!("HOME"), global_exported_mode);
+        }
+    }
+}
+
 /// Set up the USER and HOME variable.
+#[cfg(unix)]
 fn setup_user(global_exported_mode: EnvSetMode, vars: &EnvStack) {
     let uid = Uid::effective();
     let user_var = vars.get_unless_empty(L!("USER"));
@@ -557,25 +589,41 @@ fn setup_user(global_exported_mode: EnvSetMode, vars: &EnvStack) {
 }
 
 pub(crate) static FALLBACK_PATH: LazyLock<&[WString]> = LazyLock::new(|| {
-    // _CS_PATH: colon-separated paths to find POSIX utilities. Same as USER_CS_PATH.
-    let cs_path = libc::_CS_PATH;
+    #[cfg(windows)]
+    {
+        // Windows has no confstr(); use the standard system directories.
+        let system_root = std::env::var_os("SystemRoot")
+            .map(|s| osstr2wcstring(&s))
+            .unwrap_or_else(|| L!("C:\\Windows").to_owned());
+        let paths: Vec<WString> = vec![
+            system_root.clone() + L!("\\System32"),
+            system_root.clone() + L!("\\System32\\Wbem"),
+            system_root + L!("\\System32\\WindowsPowerShell\\v1.0"),
+        ];
+        return Box::leak(paths.into_boxed_slice());
+    }
+    #[cfg(unix)]
+    {
+        // _CS_PATH: colon-separated paths to find POSIX utilities. Same as USER_CS_PATH.
+        let cs_path = libc::_CS_PATH;
 
-    let buf_size = unsafe { libc::confstr(cs_path, std::ptr::null_mut(), 0) };
-    let paths: Vec<WString> = if buf_size > 0 {
-        let mut buf = vec![b'\0' as libc::c_char; buf_size];
-        unsafe { libc::confstr(cs_path, buf.as_mut_ptr(), buf_size) };
-        let buf = buf;
-        // safety: buf should contain a null-byte, and is not mutable unless we move ownership
-        let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
-        colon_split(&[cstr2wcstring(cstr)])
-    } else {
-        vec![
-            str2wcstring(PREFIX) + L!("/bin"),
-            L!("/usr/bin").to_owned(),
-            L!("/bin").to_owned(),
-        ]
-    };
-    Box::leak(paths.into_boxed_slice())
+        let buf_size = unsafe { libc::confstr(cs_path, std::ptr::null_mut(), 0) };
+        let paths: Vec<WString> = if buf_size > 0 {
+            let mut buf = vec![b'\0' as libc::c_char; buf_size];
+            unsafe { libc::confstr(cs_path, buf.as_mut_ptr(), buf_size) };
+            let buf = buf;
+            // safety: buf should contain a null-byte, and is not mutable unless we move ownership
+            let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+            colon_split(&[cstr2wcstring(cstr)])
+        } else {
+            vec![
+                str2wcstring(PREFIX) + L!("/bin"),
+                L!("/usr/bin").to_owned(),
+                L!("/bin").to_owned(),
+            ]
+        };
+        Box::leak(paths.into_boxed_slice())
+    }
 });
 
 /// Make sure the PATH variable contains something.
@@ -628,11 +676,12 @@ pub fn env_init(paths: Option<&ConfigPaths>, no_config: bool) {
 
     // Set $USER, $HOME and $EUID
     // This involves going to passwd and stuff.
-    vars.set_one(
-        L!("EUID"),
-        global_mode,
-        Uid::effective().as_raw().to_wstring(),
-    );
+    // Windows has no uid; use 0 so `$EUID` reads like "root"/admin.
+    #[cfg(unix)]
+    let euid = Uid::effective().as_raw();
+    #[cfg(windows)]
+    let euid = 0;
+    vars.set_one(L!("EUID"), global_mode, euid.to_wstring());
     setup_user(global_exported_mode, vars);
 
     if let Some(paths) = paths {
@@ -665,6 +714,21 @@ pub fn env_init(paths: Option<&ConfigPaths>, no_config: bool) {
     // Set up a default PATH
     setup_path(global_exported_mode);
 
+    // Windows: fish's virtual root has no native names for the usual POSIX directories, so an
+    // inherited `PATH` is usually just the underlying Windows `PATH`. normalize_path() maps the
+    // drive roots back (`C:\...` -> `/c/...`) and turns anything else, including relative
+    // entries, into an absolute path.
+    #[cfg(windows)]
+    if let Some(path_var) = vars.get_unless_empty(L!("PATH")) {
+        let entries = path_var.as_list();
+        let normalized: Vec<WString> = entries
+            .iter()
+            .flat_map(|v| v.split(fish_sys::windows::path::path_list_separator()))
+            .map(|p| normalize_path(p, false))
+            .collect();
+        vars.set(L!("PATH"), global_exported_mode, normalized);
+    }
+
     // Set up $IFS - this used to be in share/config.fish, but really breaks if it isn't done.
     vars.set_one(L!("IFS"), global_mode, "\n \t".into());
 
@@ -683,10 +747,25 @@ pub fn env_init(paths: Option<&ConfigPaths>, no_config: bool) {
     vars.set_one(L!("FISH_VERSION"), global_mode, version);
 
     // Set the $fish_pid variable.
-    vars.set_one(L!("fish_pid"), global_mode, getpid().as_raw().to_wstring());
+    let fish_pid = {
+        #[cfg(unix)]
+        {
+            getpid().as_raw()
+        }
+        #[cfg(windows)]
+        {
+            std::process::id() as i32
+        }
+    };
+    vars.set_one(L!("fish_pid"), global_mode, fish_pid.to_wstring());
 
     // Set the $hostname variable
+    #[cfg(unix)]
     let hostname: WString = gethostname().map_or("fish".into(), osstr2wcstring);
+    #[cfg(windows)]
+    let hostname: WString = std::env::var_os("COMPUTERNAME")
+        .map(|h| osstr2wcstring(h))
+        .unwrap_or_else(|| "fish".into());
     vars.set_one(L!("hostname"), global_mode, hostname);
 
     // Set up SHLVL variable. Not we can't use vars.get() because SHLVL is read-only, and therefore

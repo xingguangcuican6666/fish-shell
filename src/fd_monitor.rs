@@ -5,10 +5,16 @@ use crate::threads::assert_is_background_thread;
 use crate::wutil::perror_nix;
 use cfg_if::cfg_if;
 use fish_common::exit_without_destructors;
+#[cfg(windows)]
+use fish_sys::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+#[cfg(unix)]
 use fish_util::perror;
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::unistd;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,7 +23,7 @@ use std::time::Duration;
 cfg_if!(
     if #[cfg(have_eventfd)] {
         use libc::{EFD_CLOEXEC, EFD_NONBLOCK};
-    } else {
+    } else if #[cfg(unix)] {
         use crate::fds::{make_autoclose_pipes, make_fd_nonblocking};
     }
 );
@@ -46,18 +52,18 @@ impl FdEventSignaller {
                 // Note we do not want to use EFD_SEMAPHORE because we are binary (not counting) semaphore.
                 let fd = unsafe { libc::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
                 if fd < 0 {
-                    perror("eventfd");
+                    perror("eventfd", Errno::last());
                     exit_without_destructors(1);
                 }
                 use crate::fds::heightenize_fd;
                 let Ok(fd) = heightenize_fd(unsafe { OwnedFd::from_raw_fd(fd) }, true) else {
-                    perror("eventfd");
+                    perror("eventfd", Errno::last());
                     exit_without_destructors(1);
                 };
                 Self {
                     fd
                 }
-            } else {
+            } else if #[cfg(unix)] {
                 // Implementation using pipes.
                 let Ok(pipes) = make_autoclose_pipes() else {
                     exit_without_destructors(1);
@@ -67,6 +73,17 @@ impl FdEventSignaller {
                 Self {
                     fd: pipes.read,
                     write: pipes.write,
+                }
+            } else {
+                // Windows: a self-pipe. Non-blocking semantics are emulated: reads are
+                // preceded by a wait on the handle, so consuming an unsignalled event uses a
+                // zero-timeout probe rather than a nonblocking read.
+                let Ok((read, write)) = fish_sys::pipe() else {
+                    exit_without_destructors(1);
+                };
+                Self {
+                    fd: unsafe { OwnedFd::from_raw_fd(read) },
+                    write: unsafe { OwnedFd::from_raw_fd(write) },
                 }
             }
         }
@@ -97,17 +114,36 @@ impl FdEventSignaller {
             }
         );
         let mut buff = [0_u8; BUFFSIZE];
-        loop {
-            return match nix::unistd::read(self.read_fd(), &mut buff) {
-                Ok(amt) => return amt > 0,
-                Err(Errno::EINTR) => continue,
-                Err(error) => {
-                    if ![Errno::EAGAIN, Errno::EWOULDBLOCK].contains(&error) {
-                        perror_nix("read", error);
-                    }
-                    false
+        cfg_if! {
+            if #[cfg(unix)] {
+                loop {
+                    return match nix::unistd::read(self.read_fd(), &mut buff) {
+                        Ok(amt) => return amt > 0,
+                        Err(Errno::EINTR) => continue,
+                        Err(error) => {
+                            if ![Errno::EAGAIN, Errno::EWOULDBLOCK].contains(&error) {
+                                perror_nix("read", error);
+                            }
+                            false
+                        }
+                    };
                 }
-            };
+            } else {
+                // Windows reads are emulated with a peek followed by ReadFile, so the blocking
+                // variant would wait for data here - and this runs while the background monitor
+                // holds its lock, deadlocking the next `add()`. Only the nonblocking variant is
+                // safe. A widowed pipe simply reports 0; nothing will be posted again.
+                match fish_sys::read_nonblocking(self.read_fd_raw(), &mut buff) {
+                    Ok(amt) => amt > 0,
+                    Err(err) => {
+                        if !matches!(err, fish_sys::Error::EAGAIN | fish_sys::Error::EWOULDBLOCK)
+                        {
+                            perror_nix("read", err);
+                        }
+                        false
+                    }
+                }
+            }
         }
     }
 
@@ -115,29 +151,38 @@ impl FdEventSignaller {
     /// This retries on EINTR.
     pub fn post(&self) {
         // eventfd writes uint64; pipes write 1 byte.
-        cfg_if!(
-            if #[cfg(have_eventfd)] {
-                let c = 1_u64;
+        #[cfg(have_eventfd)]
+        let c = 1_u64;
+        #[cfg(not(have_eventfd))]
+        let _c = 1_u8;
+        cfg_if! {
+            if #[cfg(unix)] {
+                let mut ret;
+                loop {
+                    let bytes = c.to_ne_bytes();
+                    ret = unistd::write(unsafe { BorrowedFd::borrow_raw(self.write_fd()) }, &bytes);
+
+                    match ret {
+                        Ok(_) => break,
+                        Err(nix::Error::EINTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+
+                if let Err(err) = ret {
+                    // EAGAIN occurs if either the pipe buffer is full or the eventfd overflows (very unlikely).
+                    if ![nix::Error::EAGAIN, nix::Error::EWOULDBLOCK].contains(&err) {
+                        perror_nix("write", err);
+                    }
+                }
             } else {
-                let c = 1_u8;
-            }
-        );
-        let mut ret;
-        loop {
-            let bytes = c.to_ne_bytes();
-            ret = unistd::write(unsafe { BorrowedFd::borrow_raw(self.write_fd()) }, &bytes);
-
-            match ret {
-                Ok(_) => break,
-                Err(nix::Error::EINTR) => continue,
-                Err(_) => break,
-            }
-        }
-
-        if let Err(err) = ret {
-            // EAGAIN occurs if either the pipe buffer is full or the eventfd overflows (very unlikely).
-            if ![nix::Error::EAGAIN, nix::Error::EWOULDBLOCK].contains(&err) {
-                perror_nix("write", err);
+                let bytes = [1_u8];
+                match fish_sys::write_loop(self.write_fd(), &bytes) {
+                    // EAGAIN occurs if the pipe buffer is full; EPIPE if the reader is gone.
+                    Ok(()) => {}
+                    Err(fish_sys::Error::EAGAIN | fish_sys::Error::EWOULDBLOCK | fish_sys::Error::EPIPE) => {}
+                    Err(err) => perror_nix("write", err),
+                }
             }
         }
     }
@@ -436,14 +481,22 @@ impl BackgroundFdMonitor {
             // Note that WSLv1 doesn't throw EBADF if the fd is closed is mid-select.
             drop(data);
             let ret = fds.check_readable(timeout.map_or(Timeout::Forever, Timeout::Duration));
-            // TODO Cygwin reports ret < 0 && errno == 0 as success. Remove the workaround for msys2-runtime>=3.6.9, see https://github.com/msys2/msys2-runtime/issues/308#issuecomment-4301066343
-            let err = Errno::last();
-            if ret < 0
-                && !matches!(err, Errno::EINTR | Errno::EAGAIN)
-                && !(cfg!(cygwin) && err == Errno::from_raw(0))
-            {
-                // Surprising error
-                perror("select");
+            cfg_if! {
+                if #[cfg(unix)] {
+                    // TODO Cygwin reports ret < 0 && errno == 0 as success. Remove the workaround for msys2-runtime>=3.6.9, see https://github.com/msys2/msys2-runtime/issues/308#issuecomment-4301066343
+                    let err = Errno::last();
+                    if ret < 0
+                        && !matches!(err, Errno::EINTR | Errno::EAGAIN)
+                        && !(cfg!(cygwin) && err == Errno::from_raw(0))
+                    {
+                        // Surprising error
+                        perror("select", err);
+                    }
+                } else {
+                    // The Windows FdReadableSet reports failures as "nothing readable", so there
+                    // is no error to print here.
+                    _ = ret;
+                }
             }
 
             // Re-acquire the lock.
@@ -509,7 +562,7 @@ impl Drop for FdMonitor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use crate::portable_atomic::AtomicU64;
     use std::fs::File;

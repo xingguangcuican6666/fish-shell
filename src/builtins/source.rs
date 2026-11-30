@@ -1,11 +1,15 @@
 use super::prelude::*;
-use crate::{
-    builtins::Error, err_fmt, err_raw, err_str, fds::wopen_cloexec, nix::isatty, parser::Block,
-    reader::reader_read,
-};
+use crate::{err_fmt, err_str, parser::Block, reader::reader_read};
+#[cfg(unix)]
+use crate::{err_raw, fds::wopen_cloexec};
 use fish_common::{FilenameRef, escape};
+#[cfg(any(unix, windows))]
 use fish_widestring::str2wcstring;
+#[cfg(windows)]
+use fish_widestring::wcs2osstring;
+#[cfg(unix)]
 use nix::{fcntl::OFlag, sys::stat::Mode};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 
 /// The  source builtin, sometimes called `.`. Evaluates the contents of a file in the current
@@ -25,20 +29,23 @@ pub fn source(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
     }
 
     // If we open a file, this ensures it stays open until the end of scope.
-    let opened_file;
-
-    // The fd that we read from, either from opened_fd or stdin.
+    // `file_handle` is the *native* handle used to read the sourced file.
+    let _opened_file;
+    let file_handle;
+    // The fd that we read from; only meaningful when sourcing from stdin.
     let fd;
     let func_filename;
     let optind = opts.optind;
 
     if argc == optind || args[optind] == "-" {
         if streams.is_stdin_closed() {
-            err_str!(Error::STDIN_CLOSED).cmd(cmd).finish(streams);
+            err_str!(crate::builtins::Error::STDIN_CLOSED)
+                .cmd(cmd)
+                .finish(streams);
             return Err(STATUS_CMD_ERROR);
         }
         // Either a bare `source` which means to implicitly read from stdin or an explicit `-`.
-        if argc == optind && isatty(streams.stdin_fd()) {
+        if argc == optind && crate::nix::isatty(streams.stdin_fd()) {
             // Don't implicitly read from the terminal.
             err_str!("missing filename argument or input redirection")
                 .cmd(cmd)
@@ -47,29 +54,60 @@ pub fn source(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         }
         func_filename = FilenameRef::new(L!("-").to_owned());
         fd = streams.stdin_fd();
+        file_handle = streams.stdin_fd();
+        _opened_file = None;
     } else {
-        match wopen_cloexec(args[optind], OFlag::O_RDONLY, Mode::empty()) {
-            Ok(file) => {
-                opened_file = file;
-            }
-            Err(err) => {
-                let esc = escape(args[optind]);
-                err_fmt!("Error encountered while sourcing file '%s':", &esc)
-                    .append_to_msg('\n')
-                    .append_to_msg(&err_raw!(str2wcstring(err.desc())).cmd(cmd).to_string())
-                    .cmd(cmd)
-                    .finish(streams);
+        #[cfg(unix)]
+        {
+            match wopen_cloexec(args[optind], OFlag::O_RDONLY, Mode::empty()) {
+                Ok(file) => _opened_file = Some(file),
+                Err(err) => {
+                    let esc = escape(args[optind]);
+                    err_fmt!("Error encountered while sourcing file '%s':", &esc)
+                        .append_to_msg('\n')
+                        .append_to_msg(&err_raw!(str2wcstring(err.desc())).cmd(cmd).to_string())
+                        .cmd(cmd)
+                        .finish(streams);
 
-                return Err(STATUS_CMD_ERROR);
+                    return Err(STATUS_CMD_ERROR);
+                }
+            }
+            fd = _opened_file.as_ref().unwrap().as_raw_fd();
+            file_handle = fd;
+        }
+        #[cfg(windows)]
+        {
+            let native = fish_sys::path::to_native(args[optind]);
+            let os_path = wcs2osstring(&native);
+            match std::fs::File::open(&os_path) {
+                Ok(file) => {
+                    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&file);
+                    file_handle = fish_sys::windows::alloc_fd(handle as _, false)
+                        .expect("unable to allocate fd");
+                    _opened_file = Some(file);
+                    fd = file_handle;
+                }
+                Err(err) => {
+                    let esc = escape(args[optind]);
+                    err_fmt!("Error encountered while sourcing file '%s':", &esc)
+                        .append_to_msg('\n')
+                        .append_to_msg(
+                            &err_raw!(str2wcstring(&err.to_string()))
+                                .cmd(cmd)
+                                .to_string(),
+                        )
+                        .cmd(cmd)
+                        .finish(streams);
+
+                    return Err(STATUS_CMD_ERROR);
+                }
             }
         }
-
-        fd = opened_file.as_raw_fd();
 
         func_filename = FilenameRef::new(args[optind].to_owned());
     }
 
-    assert!(fd >= 0, "Should have a valid fd");
+    assert!(file_handle >= 0, "Should have a valid fd");
 
     let sb = parser.push_block(Block::source_block(func_filename.clone()));
     let _filename_push = parser

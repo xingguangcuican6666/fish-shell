@@ -5,25 +5,50 @@ use crate::{
     prelude::*,
     wutil::{FileId, file_id_for_file, file_id_for_path, wdirname, wunlink},
 };
+#[cfg(windows)]
+use fish_sys::open_lock_file;
+#[cfg(windows)]
+use fish_sys::{Error as WinError, Mode, OFlag};
 use fish_tempfile::random_filename;
-use fish_widestring::{osstr2wcstring, wcs2bytes, wcs2osstring};
+#[cfg(not(windows))]
+use fish_widestring::wcs2bytes;
+use fish_widestring::{osstr2wcstring, wcs2osstring};
+#[cfg(not(windows))]
 use libc::{LOCK_EX, LOCK_SH, c_int};
+#[cfg(not(windows))]
 use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
+#[cfg(not(windows))]
+use std::ffi::OsString;
+#[cfg(not(windows))]
+use std::os::{
+    fd::AsRawFd as _,
+    unix::{ffi::OsStringExt as _, fs::MetadataExt as _},
+};
 use std::{
-    ffi::OsString,
     fs::{File, OpenOptions},
-    os::{
-        fd::AsRawFd as _,
-        unix::{ffi::OsStringExt as _, fs::MetadataExt as _},
-    },
     path::PathBuf,
 };
+
+/// Translates an error from `wopen_cloexec` to a `std::io::Error`. On Unix that call returns
+/// `nix::Error`, on Windows `fish_sys::Error`.
+#[cfg(not(windows))]
+fn io_error_from_open(err: nix::Error) -> std::io::Error {
+    std::io::Error::from_raw_os_error(err as i32)
+}
+#[cfg(windows)]
+fn io_error_from_open(err: WinError) -> std::io::Error {
+    std::io::Error::from(err)
+}
 
 /// Creates a temporary file in the same directory as as `original_path`, meaning `original_path`
 /// must be a valid file path. The filename will be created by appending random alphanumeric ASCII
 /// chars to the `original_filename`.
 fn create_temporary_file(original_path: &wstr) -> std::io::Result<(File, WString)> {
+    #[cfg(not(windows))]
     let original_path = PathBuf::from(OsString::from_vec(wcs2bytes(original_path)));
+    // Windows paths are translated to native form first.
+    #[cfg(windows)]
+    let original_path = PathBuf::from(wcs2osstring(&fish_sys::path::to_native(original_path)));
     // original path must be a valid file path, so file_name should never return None.
     let prefix = original_path.file_name().unwrap().to_owned();
     let dir = original_path.parent().unwrap();
@@ -65,8 +90,230 @@ pub struct LockedFile {
     /// In that case, we proceed as if locking succeeded.
     /// This might result in corruption,
     /// but the alternative of not being able to access the file at all is not desirable either.
+    /// On Windows, this is a lock on a dedicated anchor file (see [`Self::new`]). It is an
+    /// `Option` so that [`Self::fsync_close_and_keep_lock`] can hand it to the caller; `None` is
+    /// only observable inside that method, which consumes `self`.
+    #[cfg(not(windows))]
     _locked_fd: File,
+    #[cfg(windows)]
+    _lock: Option<win_lock::Lock>,
 }
+
+/// Windows opens `.fish-lock` once per directory and releases the byte-range lock by hand, so that
+/// taking and releasing a lock never closes a handle. Closing a handle that another thread is still
+/// blocking in `LockFileEx` on would be a use-after-close, so handles live in the process-wide
+/// [`PSEUDO_FD`] table for the lifetime of fish.
+///
+/// The open handle is cached in the table (instead of being re-opened per call) so that two
+/// `LockFileEx` calls in the same process actually contend: Windows refuses a second, overlapping
+/// lock even from the same process, whereas two separately opened handles would let a second thread
+/// acquire a lock while the first still holds it.
+///
+/// Byte-range locks are not re-entrant, so concurrent locking inside one process also needs a
+/// Rust-level lock. `SHARED_READERS` records shared lockers, which are allowed concurrently.
+#[cfg(windows)]
+mod win_lock {
+    use std::{
+        collections::HashMap,
+        sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, UnlockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    use super::*;
+
+    /// One byte, at offset zero. Windows extends a lock beyond EOF, so an empty anchor file works.
+    const LOCK_BYTES: u32 = 1;
+
+    #[derive(Default)]
+    struct State {
+        /// fd → number of shared lockers.
+        shared_readers: HashMap<i32, usize>,
+        /// Whether someone holds an exclusive lock (or is waiting for one).
+        exclusive: bool,
+    }
+
+    fn lock_shared_low(fd: i32) -> std::io::Result<()> {
+        let handle = fish_sys::handle_for_fd(fd).ok_or(std::io::Error::from(WinError::EBADF))?;
+        let mut overlapped = OVERLAPPED::default();
+        let ok = unsafe { LockFileEx(handle, 0, 0, LOCK_BYTES, 0, &mut overlapped) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn lock_exclusive_low(fd: i32) -> std::io::Result<()> {
+        let handle = fish_sys::handle_for_fd(fd).ok_or(std::io::Error::from(WinError::EBADF))?;
+        let mut overlapped = OVERLAPPED::default();
+        let ok = unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                LOCK_BYTES,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn unlock_low(fd: i32) -> std::io::Result<()> {
+        let handle = fish_sys::handle_for_fd(fd).ok_or(std::io::Error::from(WinError::EBADF))?;
+        let mut overlapped = OVERLAPPED::default();
+        let ok = unsafe { UnlockFileEx(handle, 0, LOCK_BYTES, 0, &mut overlapped) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    struct Inner {
+        state: Mutex<State>,
+        /// Signalled when an exclusive locker releases and waiting readers may retry.
+        reader_cv: Condvar,
+        /// Signalled when the last shared locker releases and a waiting writer may retry.
+        writer_cv: Condvar,
+    }
+
+    static INNER: std::sync::LazyLock<Inner> = std::sync::LazyLock::new(|| Inner {
+        state: Mutex::new(State::default()),
+        reader_cv: Condvar::new(),
+        writer_cv: Condvar::new(),
+    });
+
+    fn inner() -> &'static Inner {
+        &INNER
+    }
+
+    fn lock_state() -> MutexGuard<'static, State> {
+        inner().state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A held lock on one directory's anchor file; released when dropped.
+    pub struct Lock {
+        fd: fish_sys::fd::RawFd,
+        exclusive: bool,
+    }
+
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            if let Err(e) = unlock(self.fd, self.exclusive) {
+                flog!(synced_file_access, "Failed to release file lock:", e);
+            }
+        }
+    }
+
+    /// Take a lock on the anchor file in `dir_path`, opening the anchor the first time.
+    ///
+    /// Locking may block while another process (or thread) holds a conflicting lock. On error the
+    /// caller is expected to fall back to lock-less operation.
+    pub fn lock(dir_path: &wstr, exclusive: bool) -> std::io::Result<Lock> {
+        let mut lock_path = dir_path.to_owned();
+        if !lock_path.ends_with('/') {
+            lock_path.push('/');
+        }
+        lock_path.push_str(LOCK_FILE_NAME);
+        let fd = open_lock_file(&lock_path)
+            .map_err(|err| std::io::Error::from(std::io::Error::from(err)))?;
+
+        // Mark the intent under the mutex, then make the (possibly blocking) OS call outside it.
+        // The bookkeeping is what keeps overlapping requests from the same process from being
+        // handed to `LockFileEx` out of order: each handle has at most one OS-level lock at a time.
+        let take_os_lock = {
+            let mut state = lock_state();
+            if exclusive {
+                while state.exclusive {
+                    state = inner()
+                        .writer_cv
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                state.exclusive = true;
+                true
+            } else {
+                while state.exclusive {
+                    state = inner()
+                        .reader_cv
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                let entry = state.shared_readers.entry(fd).or_insert(0);
+                let first = *entry == 0;
+                *entry += 1;
+                // Only the first shared locker takes the OS-level shared lock.
+                first
+            }
+        };
+        drop(lock_state());
+
+        let result = if !take_os_lock {
+            Ok(())
+        } else if exclusive {
+            lock_exclusive_low(fd)
+        } else {
+            lock_shared_low(fd)
+        };
+
+        if let Err(e) = result {
+            let mut state = lock_state();
+            if exclusive {
+                state.exclusive = false;
+                inner().reader_cv.notify_all();
+            } else {
+                if let Some(n) = state.shared_readers.get_mut(&fd) {
+                    *n -= 1;
+                    if *n == 0 {
+                        state.shared_readers.remove(&fd);
+                    }
+                }
+                inner().writer_cv.notify_all();
+            }
+            return Err(e);
+        }
+        Ok(Lock { fd, exclusive })
+    }
+
+    /// Release a lock previously returned by [`lock`].
+    pub fn unlock(fd: i32, exclusive: bool) -> std::io::Result<()> {
+        let mut state = lock_state();
+        if exclusive {
+            state.exclusive = false;
+            inner().reader_cv.notify_all();
+            drop(state);
+            unlock_low(fd)
+        } else {
+            let last = {
+                let n = state.shared_readers.entry(fd).or_insert(0);
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    state.shared_readers.remove(&fd);
+                    true
+                } else {
+                    false
+                }
+            };
+            inner().writer_cv.notify_all();
+            drop(state);
+            if last { unlock_low(fd) } else { Ok(()) }
+        }
+    }
+}
+
+/// Name of the lock anchor file placed next to each locked data file on Windows.
+///
+/// Windows byte-range locks apply to an open handle, so there is no way to lock the directory the
+/// way `flock` does. A separate file is also the pattern recommended by Microsoft, since locking
+/// the data file itself breaks `rename()`-based atomic replacement. This name cannot collide with
+/// a real history or universal-variable file.
+#[cfg(windows)]
+const LOCK_FILE_NAME: &str = ".fish-lock";
 
 pub const LOCKED_FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
 
@@ -80,6 +327,7 @@ pub enum WriteMethod {
 }
 
 impl LockingMode {
+    #[cfg(not(windows))]
     pub fn flock_op(&self) -> c_int {
         match self {
             Self::Shared => LOCK_SH,
@@ -120,7 +368,15 @@ impl LockedFile {
 
         // We start by locking the directory.
         // This is required to avoid racing modifications by other threads/processes.
-        let dir_fd = wopen_cloexec(dir_path, OFlag::O_RDONLY, Mode::empty())?;
+        #[cfg(not(windows))]
+        let dir_fd =
+            wopen_cloexec(dir_path, OFlag::O_RDONLY, Mode::empty()).map_err(io_error_from_open)?;
+        // Windows has no way to lock a directory handle. Instead, lock a dedicated anchor file
+        // next to the data file; every fish instance locking the same directory contends on it.
+        // `win_lock` additionally serializes threads inside one process, since `LockFileEx` locks
+        // are not re-entrant.
+        #[cfg(windows)]
+        let lock = win_lock::lock(dir_path, matches!(locking_mode, LockingMode::Exclusive(_)))?;
 
         {
             // Cygwin's `flock` is currently not thread safe (#11933)
@@ -131,6 +387,10 @@ impl LockedFile {
             };
 
             // Try locking the directory. Retry if locking was interrupted.
+            // Windows has no `flock`. `LockFileEx` would be the equivalent; locking is used to
+            // coordinate fish instances and is a no-op here for now.
+            // TODO(windows-port): use `LockFileEx` (doc_internal/windows-port.md §6).
+            #[cfg(not(windows))]
             while unsafe { libc::flock(dir_fd.as_raw_fd(), locking_mode.flock_op()) } == -1 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
@@ -140,11 +400,15 @@ impl LockedFile {
         }
 
         // Open the data file
-        let data_file = wopen_cloexec(file_path, locking_mode.file_flags(), LOCKED_FILE_MODE)?;
+        let data_file = wopen_cloexec(file_path, locking_mode.file_flags(), LOCKED_FILE_MODE)
+            .map_err(io_error_from_open)?;
 
         Ok(Self {
             data_file,
+            #[cfg(not(windows))]
             _locked_fd: dir_fd,
+            #[cfg(windows)]
+            _lock: Some(lock),
         })
     }
 
@@ -160,7 +424,16 @@ impl LockedFile {
     /// before renaming the file.
     /// <https://www.comp.nus.edu.sg/~lijl/papers/ferrite-asplos16.pdf>
     /// <https://archive.kernel.org/oldwiki/btrfs.wiki.kernel.org/index.php/FAQ.html#What_are_the_crash_guarantees_of_overwrite-by-rename.3F>
-    /// Returns the lock file so that the lock can be kept.
+    /// Returns the lock so that it can be kept; the lock is released when the returned value is
+    /// dropped.
+    #[cfg(windows)]
+    pub fn fsync_close_and_keep_lock(mut self) -> std::io::Result<win_lock::Lock> {
+        fsync(&self.data_file)?;
+        Ok(self._lock.take().expect("lock already taken"))
+    }
+
+    /// See the Windows version above.
+    #[cfg(not(windows))]
     pub fn fsync_close_and_keep_lock(self) -> std::io::Result<File> {
         fsync(&self.data_file)?;
         Ok(self._locked_fd)
@@ -171,6 +444,14 @@ impl LockedFile {
 /// This function is used instead of `sync_all` due to concerns of that being too slow on macOS,
 /// since there `libc::fcntl(fd, libc::F_FULLFSYNC)` is used internally.
 /// This weakens our guarantees on macOS.
+#[cfg(windows)]
+pub fn fsync(file: &File) -> std::io::Result<()> {
+    // `sync_all` is the portable equivalent; `fish_sys` has no `fsync` wrapper yet.
+    file.sync_all()
+}
+
+/// See the documentation on the Unix version below.
+#[cfg(not(windows))]
 pub fn fsync(file: &File) -> std::io::Result<()> {
     loop {
         match nix::unistd::fsync(file) {
@@ -227,7 +508,8 @@ where
     for _ in 0..max_attempts {
         // If we cannot open the file, there is nothing we can do,
         // so just return immediately.
-        let file = wopen_cloexec(path, OFlag::O_RDONLY, Mode::empty())?;
+        let file =
+            wopen_cloexec(path, OFlag::O_RDONLY, Mode::empty()).map_err(io_error_from_open)?;
         let initial_file_id = file_id_for_file(&file)?;
         let loaded_data = match load(&file, initial_file_id.clone()) {
             Ok(update_data) => update_data,
@@ -298,6 +580,9 @@ where
         // did, it would be tricky to set the permissions correctly. (bash doesn't get this
         // case right either).
         if let Ok(md) = old_file.metadata() {
+            // Windows has no POSIX ownership (`uid`/`gid`) and its permission model is ACL based;
+            // carry over the read-only attribute only.
+            #[cfg(not(windows))]
             if let Err(e) = std::os::unix::fs::fchown(new_file, Some(md.uid()), Some(md.gid())) {
                 flog!(
                     synced_file_access,
@@ -335,7 +620,16 @@ where
 
     /// Renames a file from `old_name` to `new_name`.
     fn rename(old_name: &wstr, new_name: &wstr) -> std::io::Result<()> {
-        if let Err(e) = std::fs::rename(wcs2osstring(old_name), wcs2osstring(new_name)) {
+        // `std::fs` on Windows needs native paths; `/c/tmp/...` would be resolved relative to the
+        // current drive and fail with ERROR_PATH_NOT_FOUND.
+        #[cfg(windows)]
+        let (old_name, new_name) = (
+            wcs2osstring(&fish_sys::path::to_native(old_name)),
+            wcs2osstring(&fish_sys::path::to_native(new_name)),
+        );
+        #[cfg(not(windows))]
+        let (old_name, new_name) = (wcs2osstring(old_name), wcs2osstring(new_name));
+        if let Err(e) = std::fs::rename(old_name, new_name) {
             flog!(
                 error,
                 wgettext_fmt!("Error when renaming file: %s", e.to_string())
@@ -405,10 +699,14 @@ where
         for _ in 0..max_attempts {
             // Reopen the tmpfile. This is important because it might have been closed by
             // explicitly dropping it.
+            #[cfg(windows)]
+            let tmp_open_name = wcs2osstring(&fish_sys::path::to_native(tmp_name));
+            #[cfg(not(windows))]
+            let tmp_open_name = wcs2osstring(tmp_name);
             tmp_file = OpenOptions::new()
                 .write(true)
                 .truncate(true)
-                .open(wcs2osstring(tmp_name))?;
+                .open(tmp_open_name)?;
 
             // The file may not exist yet.
             let initial_file_id = match file_id_for_path(path) {
@@ -418,7 +716,8 @@ where
             };
             // If we cannot open the file, there is nothing we can do,
             // so just return immediately.
-            let old_file = wopen_cloexec(path, OFlag::O_RDONLY | OFlag::O_CREAT, LOCKED_FILE_MODE)?;
+            let old_file = wopen_cloexec(path, OFlag::O_RDONLY | OFlag::O_CREAT, LOCKED_FILE_MODE)
+                .map_err(io_error_from_open)?;
             let opened_file_id = file_id_for_file(&old_file)?;
             if initial_file_id.is_some() && initial_file_id.as_ref() != Some(&opened_file_id) {
                 // File ID changed (and not just because the file was created by us).

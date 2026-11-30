@@ -4,6 +4,9 @@ use crate::proc::{Job, Pid, proc_wait_any};
 use crate::signal::SigChecker;
 use crate::wait_handle::{WaitHandleRef, WaitHandleStore};
 
+/// The conventional exit status for an interrupt (128 + SIGINT).
+const SIGINT_STATUS: i32 = 130;
+
 /// Return true if we can wait on a job.
 fn can_wait_on_job(j: &Job) -> bool {
     j.is_constructed() && !j.is_foreground() && !j.is_stopped()
@@ -132,8 +135,11 @@ fn wait_for_completion(
             return Ok(SUCCESS);
         }
         if sigint.check() {
-            return Err(128 + libc::SIGINT);
+            return Err(128 + SIGINT_STATUS);
         }
+        // Reap: this marks exited children completed and records their status in the wait
+        // handles. On Windows `proc_wait_any` polls the natively spawned children instead of the
+        // topic monitor, see proc::process_mark_finished_children.
         proc_wait_any(parser);
     }
 }

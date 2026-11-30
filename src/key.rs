@@ -1,9 +1,9 @@
+#[cfg(not(windows))]
 use nix::sys::termios::SpecialCharacterIndices;
 
-use crate::{
-    flog::FloggableDebug, localizable_string, reader::get_terminal_mode_on_startup, wgettext_fmt,
-    wutil::fish_wcstoul,
-};
+#[cfg(not(windows))]
+use crate::reader::get_terminal_mode_on_startup;
+use crate::{flog::FloggableDebug, localizable_string, wgettext_fmt, wutil::fish_wcstoul};
 use fish_common::{EscapeFlags, EscapeStringStyle, escape_string};
 use fish_fallback::fish_wcwidth;
 use fish_feature_flags::{FeatureFlag, feature_test};
@@ -193,6 +193,8 @@ pub(crate) fn canonicalize_keyed_control_char(c: char) -> char {
     if c == ' ' {
         return SPACE;
     }
+    // Windows has no termios; the console delivers the erase key as 0x7f (handled below).
+    #[cfg(not(windows))]
     if let Some(tm) = get_terminal_mode_on_startup() {
         if c == char::from(tm.c_cc[SpecialCharacterIndices::VERASE as usize]) {
             return BACKSPACE;

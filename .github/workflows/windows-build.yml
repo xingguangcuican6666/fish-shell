@@ -1,0 +1,124 @@
+name: Windows build
+
+# Builds the native Windows port (x86_64-pc-windows-msvc) and uploads fish.exe as a workflow
+# artifact. Ordinary pushes do NOT trigger this; a pushed tag does, and so does a manual
+# "Run workflow" (optionally naming an existing tag). Tag builds additionally attach the
+# archive to the GitHub release of that tag.
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build (empty builds the current ref)'
+        required: false
+        type: string
+      debug:
+        description: 'Build with the debug profile and extra logging'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build fish.exe
+    runs-on: windows-latest
+    steps:
+      - name: Resolve the ref to build
+        id: ref
+        shell: bash
+        run: |
+          ref="${{ inputs.tag }}"
+          if [ -z "$ref" ]; then
+            ref="${{ github.ref }}"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            echo "profile=debug" >> "$GITHUB_OUTPUT"
+          else
+            echo "profile=release" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          # git_version_gen.sh needs the tag to produce a release version string.
+          fetch-depth: 0
+
+      # The repository pins no toolchain; follow the newest stable, which is >= rust-version.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc-${{ steps.ref.outputs.profile }}
+
+      - name: Build
+        shell: bash
+        env:
+          PROFILE: ${{ steps.ref.outputs.profile }}
+        run: |
+          if [ "$PROFILE" = "debug" ]; then
+            cargo build --locked --bin fish
+            echo "exe=target/debug/fish.exe" >> "$GITHUB_ENV"
+          else
+            cargo build --release --locked --bin fish
+            echo "exe=target/release/fish.exe" >> "$GITHUB_ENV"
+          fi
+
+      - name: Determine the version and archive name
+        id: version
+        shell: bash
+        run: |
+          version="$(build_tools/git_version_gen.sh 2>/dev/null || true)"
+          if [ -z "$version" ]; then
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "archive=fish-$version-windows-x86_64.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          "$exe" --version
+          "$exe" -c 'echo windows-port-ok'
+          "$exe" -c 'echo PWD=$PWD; cd ..; echo PWD2=$PWD; cd /c/windows; echo PWD3=$PWD'
+          "$exe" -c 'echo "echo piped-ok" | source'
+          "$exe" -c 'echo abc | read -a parts; echo parts=$parts'
+          # The full smoke script uses builtins only, so no coreutils are required.
+          "$exe" tests/windows/smoke.fish
+
+      - name: Package
+        shell: bash
+        run: |
+          archive="dist/${{ steps.version.outputs.archive }}"
+          mkdir -p dist
+          # Archive from the repository root so the zip keeps the share/ layout next to fish.exe.
+          if [ -d share ]; then
+            7z a "$archive" "$exe" ./share
+          else
+            7z a "$archive" "$exe"
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.archive }}
+          path: dist/${{ steps.version.outputs.archive }}
+          if-no-files-found: error
+
+      - name: Attach to the release for this tag
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/${{ steps.version.outputs.archive }}
+          # A tag may already have a release from the regular release workflow; append to it.
+          fail_on_unmatched_files: true

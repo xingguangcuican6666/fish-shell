@@ -7,9 +7,13 @@
 //! The current implementation is less smart than ncurses allows and can not for example move blocks
 //! of text around to handle text insertion.
 
-use crate::common::{get_omitted_newline_str, has_working_tty_timestamps, shell_modes};
+#[cfg(unix)]
+use crate::common::shell_modes;
+use crate::common::{get_omitted_newline_str, has_working_tty_timestamps};
 use crate::editable_line::line_at_cursor;
 use crate::env::Environment;
+#[cfg(windows)]
+use crate::fds::RawFd;
 use crate::flog::{flog, flogf};
 use crate::global_safety::RelaxedAtomicBool;
 use crate::highlight::{HighlightColorResolver, HighlightRole, HighlightSpec};
@@ -28,8 +32,14 @@ use fish_common::write_loop;
 use fish_fallback::{fish_wcswidth_canonicalizing, fish_wcwidth};
 use fish_wcstringutil::{fish_wcwidth_visible, string_prefixes_string};
 use fish_widestring::{ELLIPSIS_CHAR, wcs2bytes};
+#[cfg(unix)]
 use libc::{STDERR_FILENO, STDOUT_FILENO};
+#[cfg(unix)]
 use nix::sys::termios;
+#[cfg(windows)]
+const STDERR_FILENO: RawFd = 2;
+#[cfg(windows)]
+const STDOUT_FILENO: RawFd = 1;
 use std::cell::RefCell;
 use std::collections::LinkedList;
 use std::io::Write as _;
@@ -894,10 +904,14 @@ impl Screen {
         let s = if y_steps < 0 {
             Some(CursorUp)
         } else if y_steps > 0 {
-            if shell_modes()
+            #[cfg(unix)]
+            let onlcr = shell_modes()
                 .output_flags
-                .contains(termios::OutputFlags::ONLCR)
-            {
+                .contains(termios::OutputFlags::ONLCR);
+            // Windows consoles always translate '\n' to CRLF on output.
+            #[cfg(windows)]
+            let onlcr = true;
+            if onlcr {
                 // See GitHub issue #4505.
                 // Most consoles use a simple newline as the cursor down escape.
                 // If ONLCR is enabled (which it normally is) this will of course

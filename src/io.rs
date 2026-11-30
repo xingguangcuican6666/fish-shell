@@ -10,14 +10,41 @@ use crate::{
     redirection::{RedirectionMode, RedirectionSpecList},
     wutil::{perror_io, perror_nix, unescape_bytes_and_write_to_fd, wdirname, wstat},
 };
-use fish_util::perror;
+#[cfg(windows)]
+use fish_common::STDOUT_FILENO;
+#[cfg(windows)]
+use fish_sys::{Error as WinError, Mode, OFlag};
 use fish_widestring::{bytes2wcstring, wcs2bytes};
+#[cfg(not(windows))]
 use libc::STDOUT_FILENO;
+#[cfg(not(windows))]
 use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
+
+/// Whether `err` is an interrupt (which fish treats as a cancellation on Unix).
+#[cfg(not(windows))]
+fn is_eintr(err: &nix::Error) -> bool {
+    *err == nix::Error::EINTR
+}
+#[cfg(windows)]
+fn is_eintr(err: &WinError) -> bool {
+    *err == WinError::EINTR
+}
+/// Whether `err` is EEXIST (used to report `noclobber`).
+#[cfg(not(windows))]
+fn is_eexist(err: &nix::Error) -> bool {
+    *err == nix::Error::EEXIST
+}
+#[cfg(windows)]
+fn is_eexist(err: &WinError) -> bool {
+    *err == WinError::EEXIST
+}
+#[cfg(windows)]
+use fish_sys::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::{
     fs::File,
     io,
-    os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
@@ -325,7 +352,13 @@ impl IoBufferfill {
         assert!(target >= 0, "Invalid target fd");
 
         // Construct our pipes.
+        #[cfg(not(windows))]
         let pipes = make_autoclose_pipes()?;
+        #[cfg(windows)]
+        let pipes = make_autoclose_pipes().map_err(|e| {
+            flog!(warning, PIPE_ERROR);
+            io::Error::other(e.to_string())
+        })?;
         // Our buffer will read from the read end of the pipe. This end must be non-blocking. This is
         // because our fillthread needs to poll to decide if it should shut down, and also accept input
         // from direct buffer transfers.
@@ -411,6 +444,7 @@ impl IoBuffer {
     /// Read some, filling the buffer. The buffer is passed in to enforce that the append lock is
     /// held. Return positive on success, 0 if closed, -1 on error (in which case errno will be
     /// set).
+    #[cfg(not(windows))]
     pub fn read_once(
         fd: BorrowedFd<'_>,
         buffer: &mut MutexGuard<'_, SeparatedBuffer>,
@@ -429,6 +463,34 @@ impl IoBuffer {
                 Err(Errno::EINTR) => continue,
                 Err(error) => {
                     if ![nix::Error::EAGAIN, nix::Error::EWOULDBLOCK].contains(&error) {
+                        perror_nix("read", error);
+                    }
+                }
+            }
+            break amt;
+        }
+    }
+
+    /// Windows version of `read_once`: the error type is `fish_sys::Error`.
+    #[cfg(windows)]
+    pub fn read_once(
+        fd: BorrowedFd<'_>,
+        buffer: &mut MutexGuard<'_, SeparatedBuffer>,
+    ) -> Result<usize, WinError> {
+        let mut bytes = [b'\0'; 4096 * 4];
+
+        // We want to swallow EINTR only; in particular EAGAIN needs to be returned back to the caller.
+        loop {
+            let amt = fish_sys::read_nonblocking(fd.as_raw_fd(), &mut bytes);
+            match amt {
+                Ok(amt) => {
+                    if amt != 0 {
+                        buffer.append(&bytes[0..amt], SeparationType::Inferred);
+                    }
+                }
+                Err(WinError::EINTR) => continue,
+                Err(error) => {
+                    if ![WinError::EAGAIN, WinError::EWOULDBLOCK].contains(&error) {
                         perror_nix("read", error);
                     }
                 }
@@ -489,8 +551,18 @@ fn begin_filling(iobuffer: IoBuffer, fd: OwnedFd) -> FdMonitorItemId {
     let item_callback: Callback = Box::new(move |fd: &mut Option<OwnedFd>| {
         let mut buf = iobuffer.0.lock().unwrap();
         let ret = IoBuffer::read_once(fd.as_ref().unwrap().as_fd(), &mut buf);
+        #[cfg(unix)]
+        let would_block = matches!(
+            ret,
+            Err(error) if [nix::Error::EAGAIN, nix::Error::EWOULDBLOCK].contains(&error)
+        );
+        #[cfg(windows)]
+        let would_block = matches!(
+            ret,
+            Err(error) if [WinError::EAGAIN, WinError::EWOULDBLOCK].contains(&error)
+        );
         if match ret {
-            Err(error) if [nix::Error::EAGAIN, nix::Error::EWOULDBLOCK].contains(&error) => false,
+            Err(_) if would_block => false,
             Ok(0) | Err(_) => true,
             _ => false,
         } {
@@ -544,11 +616,22 @@ impl IoChain {
     pub fn append_from_specs(&mut self, specs: &RedirectionSpecList, pwd: &wstr) -> bool {
         let mut have_error = false;
 
-        let print_error = |err, target: &wstr| {
+        // The platform-specific error type of `wopen_cloexec` (`nix::Error` on Unix,
+        // `fish_sys::Error` on Windows).
+        #[cfg(not(windows))]
+        type OpenError = nix::Error;
+        #[cfg(windows)]
+        type OpenError = WinError;
+
+        let print_error = |err: OpenError, target: &wstr| {
             // If the error is that the file doesn't exist
             // or there's a non-directory component,
             // find the first problematic component for a better message.
-            if [Errno::ENOENT, Errno::ENOTDIR].contains(&err) {
+            #[cfg(not(windows))]
+            let not_found = [Errno::ENOENT, Errno::ENOTDIR].contains(&err);
+            #[cfg(windows)]
+            let not_found = err == WinError::ENOENT;
+            if not_found {
                 flogf!(warning, FILE_ERROR, target);
                 let mut dname: &wstr = target;
                 while !dname.is_empty() {
@@ -563,12 +646,12 @@ impl IoChain {
                     }
                     dname = next;
                 }
-            } else if err != Errno::EINTR {
+            } else if !is_eintr(&err) {
                 // If we get EINTR we had a cancel signal.
                 // That's expected (ctrl-c on the commandline),
                 // so no warning.
                 flogf!(warning, FILE_ERROR, target);
-                perror("open");
+                perror_nix("open", err);
             }
         };
 
@@ -595,12 +678,12 @@ impl IoChain {
                             self.push(Arc::new(IoFile::new(spec.fd, file)));
                         }
                         Err(err) => {
-                            if oflags.contains(OFlag::O_EXCL) && err == nix::Error::EEXIST {
+                            if oflags.contains(OFlag::O_EXCL) && is_eexist(&err) {
                                 flogf!(warning, NOCLOB_ERROR, spec.target);
                             } else if spec.mode != RedirectionMode::TryInput
                                 && should_flog!(warning)
                             {
-                                print_error(Errno::last(), &spec.target);
+                                print_error(err, &spec.target);
                             }
                             // If opening a file fails, insert a closed FD instead of the file redirection
                             // and return false. This lets execution potentially recover and at least gives
@@ -615,10 +698,10 @@ impl IoChain {
                                     Ok(fd) => {
                                         self.push(Arc::new(IoFile::new(spec.fd, fd)));
                                     }
-                                    _ => {
+                                    Err(err) => {
                                         // /dev/null can't be opened???
                                         if should_flog!(warning) {
-                                            print_error(Errno::last(), L!("/dev/null"));
+                                            print_error(err, L!("/dev/null"));
                                         }
                                         self.push(Arc::new(IoClose::new(spec.fd)));
                                         have_error = true;

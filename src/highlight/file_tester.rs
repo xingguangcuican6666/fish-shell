@@ -19,11 +19,21 @@ use fish_widestring::{
     INTERNAL_SEPARATOR, L, PROCESS_EXPAND_SELF, SLICE_BEGIN, SLICE_END, VARIABLE_EXPAND,
     VARIABLE_EXPAND_SINGLE, WExt as _, WString, wstr,
 };
+#[cfg(unix)]
 use libc::PATH_MAX;
+/// Longest path we bother highlighting; same as `PATH_MAX` on Unix.
+#[cfg(windows)]
+const PATH_MAX: u32 = 4096;
+#[cfg(windows)]
+use crate::fds::BorrowedFd;
+#[cfg(windows)]
+use fish_sys::windows::AccessFlags;
+#[cfg(unix)]
 use nix::unistd::AccessFlags;
 use std::collections::{HashMap, hash_map};
 #[cfg(apple)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::fd::BorrowedFd;
 
 // This is used only internally to this file, and is exposed only for testing.
@@ -190,7 +200,11 @@ impl<'src, 'wd, 'opctx> FileTester<'src, 'wd, 'opctx> {
                             && waccess(&target_path, AccessFlags::W_OK).is_ok();
                     }
                     Err(err) => {
-                        if err.raw_os_error() == Some(libc::ENOENT) {
+                        #[cfg(unix)]
+                        let is_enoent = err.raw_os_error() == Some(libc::ENOENT);
+                        #[cfg(windows)]
+                        let is_enoent = err.kind() == std::io::ErrorKind::NotFound;
+                        if is_enoent {
                             // File does not exist. Check if its parent directory is writable.
                             let mut parent = wdirname(&target_path).to_owned();
 
@@ -439,7 +453,7 @@ fn fs_is_case_insensitive(
     icase
 }
 
-#[cfg(not(apple))]
+#[cfg(all(not(apple), unix))]
 fn fs_is_case_insensitive(
     _path: &wstr,
     _fd: Option<BorrowedFd<'_>>,
@@ -449,7 +463,20 @@ fn fs_is_case_insensitive(
     false
 }
 
-#[cfg(test)]
+// Windows has no `_PC_CASE_SENSITIVE`; NTFS is case-insensitive by default.
+#[cfg(windows)]
+#[allow(unused_variables)]
+fn fs_is_case_insensitive(
+    path: &wstr,
+    fd: Option<BorrowedFd<'_>>,
+    case_sensitivity_cache: &mut CaseSensitivityCache,
+) -> bool {
+    return true;
+}
+
+// The filesystem tests below rely on POSIX permission bits, which the Windows port emulates
+// only partially, so they are Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::{FileTester, IsErr, IsFile, PathFlags, is_potential_path};
     use crate::{

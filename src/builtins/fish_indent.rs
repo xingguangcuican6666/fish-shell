@@ -26,12 +26,14 @@ use fish_common::{ReadExt as _, UnescapeFlags, UnescapeStringStyle, unescape_str
 use fish_wcstringutil::count_preceding_backslashes;
 use fish_wgetopt::{ArgType, WGetopter, WOption, wopt};
 use fish_widestring::{INTERNAL_SEPARATOR, bytes2wcstring, osstr2wcstring, wcs2bytes};
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::{
-    ffi::OsStr,
     fmt::Write as _,
     fs,
     io::{Read, Write as _},
-    os::unix::ffi::OsStrExt as _,
 };
 
 /// Note: this got somewhat more complicated after introducing the new AST, because that AST no
@@ -1085,7 +1087,7 @@ fn do_indent(
             src = bytes2wcstring(&buf);
         } else {
             let arg = args[i];
-            match fs::File::open(OsStr::from_bytes(&wcs2bytes(arg))) {
+            match fs::File::open(openable_path(arg)) {
                 Ok(file) => {
                     match read_file(file) {
                         Ok(s) => src = s,
@@ -1166,7 +1168,7 @@ fn do_indent(
             }
             OutputType::File => {
                 if output_wtext != src {
-                    match fs::File::create(OsStr::from_bytes(&wcs2bytes(output_location))) {
+                    match fs::File::create(openable_path(output_location)) {
                         Ok(mut file) => {
                             _ = file.write_all(&wcs2bytes(&output_wtext));
                         }
@@ -1214,6 +1216,18 @@ fn do_indent(
 static DUMP_PARSE_TREE: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
 // Read the entire contents of a file into the specified string.
+/// Turn a fish-style path (which may contain virtual `/c/...`) into something the host
+/// filesystem understands.
+#[cfg(unix)]
+fn openable_path(arg: &wstr) -> std::ffi::OsString {
+    OsStr::from_bytes(&wcs2bytes(arg)).to_owned()
+}
+
+#[cfg(windows)]
+fn openable_path(arg: &wstr) -> std::ffi::OsString {
+    fish_widestring::wcs2osstring(&fish_sys::path::to_native(arg))
+}
+
 fn read_file(mut f: impl Read) -> Result<WString, ()> {
     let mut buf = vec![];
     f.read_to_end(&mut buf).map_err(|_| ())?;

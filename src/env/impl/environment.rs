@@ -1,7 +1,7 @@
 use super::var::{ELECTRIC_VARIABLES, ElectricVar, is_read_only};
-use crate::env::{
-    EnvMode, EnvSetMode, EnvStackSetResult, EnvVar, EnvVarFlags, PATH_ARRAY_SEP, Statuses, VarTable,
-};
+#[cfg(not(windows))]
+use crate::env::PATH_ARRAY_SEP;
+use crate::env::{EnvMode, EnvSetMode, EnvStackSetResult, EnvVar, EnvVarFlags, Statuses, VarTable};
 use crate::env_universal_common::EnvUniversal;
 use crate::flog::flog;
 use crate::global_safety::RelaxedAtomicBool;
@@ -10,11 +10,12 @@ use crate::portable_atomic::AtomicU64;
 use crate::prelude::*;
 use crate::threads::is_forked_child;
 use crate::wutil::fish_wcstol_radix;
+#[cfg(unix)]
 use fish_widestring::wcs2zstring;
+#[cfg(unix)]
 use nix::sys::stat::{Mode, umask};
 use std::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::marker::PhantomData;
 use std::mem;
 use std::sync::LazyLock;
@@ -33,9 +34,18 @@ pub fn uvars() -> MutexGuard<'static, EnvUniversal> {
 pub static UVAR_SCOPE_IS_GLOBAL: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
 /// Apply the pathvar behavior, splitting about colons.
+///
+/// On Windows a `;` separates paths natively, so inherited path lists are split on `;` only:
+/// fish's drive roots (`/c/foo`) never contain a colon, and splitting a native `C:\...` on `:`
+/// would leave a stray drive letter behind.
 pub fn colon_split<T: AsRef<wstr>>(val: &[T]) -> Vec<WString> {
+    #[cfg(windows)]
+    let sep = fish_sys::windows::path::path_list_separator();
     let mut split_val = Vec::new();
     for str in val.iter() {
+        #[cfg(windows)]
+        split_val.extend(str.as_ref().split(sep).map(|s| s.to_owned()));
+        #[cfg(not(windows))]
         split_val.extend(str.as_ref().split(PATH_ARRAY_SEP).map(|s| s.to_owned()));
     }
     split_val
@@ -74,7 +84,10 @@ fn set_umask(list_val: &[WString]) -> EnvStackSetResult {
     }
     // Do not actually create a umask variable. On env_stack_t::get() it will be calculated.
     // We already checked that `mask` is in range 0..=0o777.
+    #[cfg(unix)]
     umask(Mode::from_bits(mask as libc::mode_t).unwrap());
+    #[cfg(not(unix))]
+    let _ = mask; // Windows has no umask; accept the value but do nothing with it.
     EnvStackSetResult::Ok
 }
 
@@ -489,6 +502,29 @@ impl EnvScopedImpl {
         }
     }
 
+    /// Return the exported variables as a list of `(name, value)` pairs.
+    ///
+    /// This is what Windows uses to build the child environment block: the block needs the
+    /// individual strings, not the `NAME=value` form.
+    #[cfg(windows)]
+    pub fn export_pairs(&self, lock: &EnvLockGuard) -> Vec<(WString, WString)> {
+        let mut vals = VarTable::new();
+        Self::get_exported(lock, &self.globals, &mut vals);
+        Self::get_exported(lock, &self.locals, &mut vals);
+        for (key, var) in uvars().get_table() {
+            if var.exports() {
+                vals.entry(key.clone()).or_insert(var.clone());
+            }
+        }
+        vals.insert(
+            L!("PWD").to_owned(),
+            EnvVar::new_from_name(L!("PWD"), self.perproc_data.pwd.clone()),
+        );
+        vals.into_iter()
+            .map(|(key, val)| (key, val.as_string().to_owned()))
+            .collect()
+    }
+
     /// Return a newly allocated export array.
     fn create_export_array(&self, lock: &EnvLockGuard) -> Arc<OwningNullTerminatedArray> {
         flog!(env_export, "create_export_array() recalc");
@@ -511,12 +547,16 @@ impl EnvScopedImpl {
         );
 
         // Construct the export list: a list of strings of the form key=value.
-        let mut export_list: Vec<CString> = Vec::with_capacity(vals.len());
+        let mut export_list: Vec<crate::null_terminated_array::ZString> =
+            Vec::with_capacity(vals.len());
         for (key, val) in vals {
             let mut str = key;
             str.push('=');
             str.push_utfstr(&val.as_string());
+            #[cfg(unix)]
             export_list.push(wcs2zstring(&str));
+            #[cfg(windows)]
+            export_list.push(fish_widestring::wcs2zstring(&str));
         }
         Arc::new(OwningNullTerminatedArray::new(export_list))
     }

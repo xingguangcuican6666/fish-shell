@@ -3,14 +3,23 @@
 use super::prelude::*;
 use crate::{
     env::{EnvMode, Environment as _},
-    err_fmt, err_raw, err_str,
-    fds::{BEST_O_SEARCH, wopen_dir},
+    err_fmt, err_str,
     parser::ParserEnvSetMode,
     path::path_apply_cdpath,
     wutil::{normalize_path, wreadlink, wrealpath},
 };
+#[cfg(unix)]
+use crate::{
+    err_raw,
+    fds::{BEST_O_SEARCH, wopen_dir},
+};
+#[cfg(unix)]
 use fish_widestring::str2wcstring;
+#[cfg(unix)]
 use nix::{errno::Errno, unistd::fchdir};
+#[cfg(windows)]
+use std::io;
+#[cfg(unix)]
 use std::sync::Arc;
 
 // Return whether a cd path is relative to the current directory.
@@ -24,6 +33,7 @@ fn is_relative_cd_path(path: &wstr) -> bool {
 // On failure, return an error.
 // The fd is stashed in the parser for eventual support for thread-backed subshells
 // with distinct CWDs.
+#[cfg(unix)]
 fn try_chdir(parser: &mut Parser, dir: &wstr, deref_symlink: bool) -> Result<(), Errno> {
     let norm_dir = normalize_path(dir, true);
     // Try opening the directory and invoking fchdir().
@@ -50,7 +60,35 @@ fn try_chdir(parser: &mut Parser, dir: &wstr, deref_symlink: bool) -> Result<(),
     Ok(())
 }
 
+// Windows has no `fchdir`; change the process directory directly with `SetCurrentDirectoryW`.
+#[cfg(windows)]
+fn try_chdir(parser: &mut Parser, dir: &wstr, deref_symlink: bool) -> Result<(), io::Error> {
+    let norm_dir = normalize_path(dir, true);
+    let native = fish_sys::path::to_native(&norm_dir);
+    let os_path = fish_widestring::wcs2osstring(&native);
+    let md = std::fs::metadata(&os_path)?;
+    if !md.is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    std::env::set_current_dir(&os_path)?;
+
+    let mut new_pwd = norm_dir;
+    if deref_symlink {
+        if let Ok(real_dir) = wrealpath(&new_pwd) {
+            new_pwd = real_dir;
+        }
+    }
+
+    parser.set_var_and_fire(
+        L!("PWD"),
+        ParserEnvSetMode::new(EnvMode::GLOBAL_EXPORTED),
+        vec![new_pwd],
+    );
+    Ok(())
+}
+
 // An error returned when trying to cd to one of many candidate directories.
+#[cfg(unix)]
 struct TryCdError {
     // The "best" error.
     error: Errno,
@@ -58,6 +96,17 @@ struct TryCdError {
     broken_symlink: Option<(WString, WString)>,
 }
 
+// An error returned when trying to cd to one of many candidate directories.
+#[cfg(windows)]
+struct TryCdError {
+    // The error kind, from `std::io`. Windows has no errno-style error codes exposed by the APIs
+    // fish uses, so we classify on `io::ErrorKind`.
+    error: io::ErrorKind,
+    // If the error is a broken symlink, the path to the symlink and what it was trying to point to.
+    broken_symlink: Option<(WString, WString)>,
+}
+
+#[cfg(unix)]
 // Attempt to cd to each of the candidate directories in turn.
 // If any succeeds, update the parser's environment variables, stash the fd, and return a builtin status code of SUCCESS.
 // If all fail, return the "best" error, along with information about a broken symlink if relevant.
@@ -114,6 +163,54 @@ fn try_cd_to_dirs(
     }
 
     // We failed to cd to any of the directories. Return the best error, which must exist.
+    let error = best_errno.expect("best_errno should be set");
+    Err(TryCdError {
+        error,
+        broken_symlink,
+    })
+}
+
+// Attempt to cd to each of the candidate directories in turn.
+// Windows has no errno, so we classify failures by `io::ErrorKind`.
+#[cfg(windows)]
+fn try_cd_to_dirs(
+    parser: &mut Parser,
+    dirs: &[WString],
+    deref_symlink: bool,
+) -> Result<Success, TryCdError> {
+    use std::io::ErrorKind;
+
+    assert!(!dirs.is_empty(), "dirs should not be empty");
+    let mut best_errno: Option<ErrorKind> = None;
+    let mut broken_symlink: Option<(WString, WString)> = None;
+
+    for dir in dirs {
+        let norm_dir = normalize_path(dir, true);
+        let res = try_chdir(parser, &norm_dir, deref_symlink);
+        let Err(err) = res else {
+            return Ok(SUCCESS);
+        };
+
+        let kind = err.kind();
+        if kind == ErrorKind::NotFound {
+            // If this is the first broken symlink, record it.
+            if broken_symlink.is_none() {
+                if let Some(symlink_dest) = wreadlink(&norm_dir) {
+                    broken_symlink = Some((norm_dir, symlink_dest));
+                }
+            }
+            if best_errno.is_none() {
+                best_errno = Some(kind);
+            }
+            continue;
+        }
+        // A "not a directory" failure is worth reporting, but keep looking through CDPATH.
+        if best_errno != Some(ErrorKind::NotADirectory) {
+            best_errno = Some(kind);
+        }
+        break;
+    }
+
     let error = best_errno.expect("best_errno should be set");
     Err(TryCdError {
         error,
@@ -228,7 +325,11 @@ pub fn cd(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
     // actual cwd via realpath("."). We only do this for arguments that explicitly refer to the
     // current directory; absolute paths and bare relative names are reported as
     // ordinary errors. zsh's `cd_try_chdir` has an equivalent fallback.
-    if err.error == Errno::ENOENT && is_relative_cd_path(dir_in) {
+    #[cfg(unix)]
+    let relative_path_error = err.error == Errno::ENOENT;
+    #[cfg(windows)]
+    let relative_path_error = err.error == std::io::ErrorKind::NotFound;
+    if relative_path_error && is_relative_cd_path(dir_in) {
         if let Ok(mut real_pwd) = wrealpath(L!(".")) {
             if !real_pwd.ends_with('/') {
                 real_pwd.push('/');
@@ -251,6 +352,7 @@ pub fn cd(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
         broken_symlink,
     } = err;
 
+    #[cfg(unix)]
     let mut err = if errno == Errno::ENOTDIR {
         err_fmt!("'%s' is not a directory", dir_in)
     } else if let Some((symlink, symlink_dest)) = &broken_symlink {
@@ -269,6 +371,23 @@ pub fn cd(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
         err_raw!(str2wcstring(errno.to_string()))
             .cmd(L!("cd"))
             .finish(streams);
+        err_fmt!("Unknown error trying to locate directory '%s'", dir_in)
+    };
+
+    #[cfg(windows)]
+    let mut err = if errno == std::io::ErrorKind::NotADirectory {
+        err_fmt!("'%s' is not a directory", dir_in)
+    } else if let Some((symlink, symlink_dest)) = &broken_symlink {
+        err_fmt!(
+            "'%s' is a broken symbolic link to '%s'",
+            symlink,
+            symlink_dest
+        )
+    } else if errno == std::io::ErrorKind::NotFound {
+        err_fmt!(DIR_DOES_NOT_EXIST, dir_in)
+    } else if errno == std::io::ErrorKind::PermissionDenied {
+        err_fmt!("Permission denied: '%s'", dir_in)
+    } else {
         err_fmt!("Unknown error trying to locate directory '%s'", dir_in)
     };
 

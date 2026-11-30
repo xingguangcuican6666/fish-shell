@@ -8,6 +8,7 @@ use crate::parser::Parser;
 use crate::proc::{Job, add_disowned_job};
 use crate::{err_fmt, err_str};
 use fish_widestring::wstr;
+#[cfg(not(windows))]
 use nix::sys::signal::{Signal, killpg};
 
 /// Helper for builtin_disown.
@@ -18,9 +19,10 @@ fn disown_job(cmd: &wstr, streams: &mut IoStreams, j: &Job) {
     }
 
     // Stopped disowned jobs must be manually signaled; explain how to do so.
-    let pgid = j.pgid();
     if j.is_stopped() {
-        if let Some(pgid) = pgid {
+        // Windows has no process groups to signal; stopped jobs are not a thing there.
+        #[cfg(not(windows))]
+        if let Some(pgid) = j.pgid() {
             _ = killpg(pgid.as_nullable_pid(), Some(Signal::SIGCONT));
         }
         err_fmt!(

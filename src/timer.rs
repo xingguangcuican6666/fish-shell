@@ -14,7 +14,9 @@
 //! but it's still the best we can do because we don't know how long of a time might elapse between
 //! `TimerSnapshot` instances and need to avoid rollover.
 
+#[cfg(unix)]
 use nix::sys::resource::{Usage, UsageWho, getrusage};
+#[cfg(unix)]
 use nix::sys::time::TimeVal;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -29,8 +31,16 @@ enum Unit {
 
 struct TimerSnapshot {
     wall_time: Instant,
+    /// CPU time consumed by fish itself (system, user).
+    #[cfg(unix)]
     cpu_fish: Usage,
+    #[cfg(unix)]
     cpu_children: Usage,
+    /// Windows has no `RUSAGE_CHILDREN`, so child CPU time is always zero there.
+    #[cfg(windows)]
+    cpu_fish: crate::win32::CpuTimes,
+    #[cfg(windows)]
+    cpu_children: crate::win32::CpuTimes,
 }
 
 /// Create a `TimerSnapshot` and return a `PrintElapsedOnDrop` object that will print upon
@@ -43,13 +53,24 @@ pub fn push_timer() -> PrintElapsedOnDrop {
 
 impl TimerSnapshot {
     pub fn take() -> TimerSnapshot {
-        TimerSnapshot {
-            // getrusage should never fail.
-            // POSIX rusage getrusage only fails if the who value is invalid. Both `RUSAGE_SELF` and
-            // `RUSAGE_CHILDREN` are valid, so this should never fail.
-            cpu_fish: getrusage(UsageWho::RUSAGE_SELF).unwrap(),
-            cpu_children: getrusage(UsageWho::RUSAGE_CHILDREN).unwrap(),
-            wall_time: Instant::now(),
+        #[cfg(unix)]
+        {
+            TimerSnapshot {
+                // getrusage should never fail.
+                // POSIX rusage getrusage only fails if the who value is invalid. Both `RUSAGE_SELF` and
+                // `RUSAGE_CHILDREN` are valid, so this should never fail.
+                cpu_fish: getrusage(UsageWho::RUSAGE_SELF).unwrap(),
+                cpu_children: getrusage(UsageWho::RUSAGE_CHILDREN).unwrap(),
+                wall_time: Instant::now(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            TimerSnapshot {
+                cpu_fish: crate::win32::process_cpu_times(None).unwrap_or_default(),
+                cpu_children: crate::win32::CpuTimes::default(),
+                wall_time: Instant::now(),
+            }
         }
     }
 
@@ -57,17 +78,29 @@ impl TimerSnapshot {
     /// instances. The returned string can take one of two formats, depending on the value of the
     /// `verbose` parameter.
     pub fn get_delta(t1: &TimerSnapshot, t2: &TimerSnapshot, verbose: bool) -> String {
+        #[cfg(unix)]
         #[allow(clippy::unnecessary_cast)]
         const fn from(val: TimeVal) -> Duration {
             let micros = val.tv_sec() as i64 * 1_000_000 + val.tv_usec() as i64;
             Duration::from_micros(micros as u64)
         }
 
-        let mut fish_sys = from(t2.cpu_fish.system_time()) - from(t1.cpu_fish.system_time());
-        let mut fish_usr = from(t2.cpu_fish.user_time()) - from(t1.cpu_fish.user_time());
-        let mut child_sys =
-            from(t2.cpu_children.system_time()) - from(t1.cpu_children.system_time());
-        let mut child_usr = from(t2.cpu_children.user_time()) - from(t1.cpu_children.user_time());
+        #[cfg(unix)]
+        let (mut fish_sys, mut fish_usr, mut child_sys, mut child_usr) = (
+            from(t2.cpu_fish.system_time()) - from(t1.cpu_fish.system_time()),
+            from(t2.cpu_fish.user_time()) - from(t1.cpu_fish.user_time()),
+            from(t2.cpu_children.system_time()) - from(t1.cpu_children.system_time()),
+            from(t2.cpu_children.user_time()) - from(t1.cpu_children.user_time()),
+        );
+        #[cfg(windows)]
+        let (mut fish_sys, mut fish_usr, mut child_sys, mut child_usr) = (
+            t2.cpu_fish.system.saturating_sub(t1.cpu_fish.system),
+            t2.cpu_fish.user.saturating_sub(t1.cpu_fish.user),
+            t2.cpu_children
+                .system
+                .saturating_sub(t1.cpu_children.system),
+            t2.cpu_children.user.saturating_sub(t1.cpu_children.user),
+        );
 
         // The result from getrusage is not necessarily realtime, it may be cached from a few
         // microseconds ago. In the event that execution completes extremely quickly or there is
@@ -192,7 +225,7 @@ impl Unit {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::TimerSnapshot;
     use std::time::Duration;

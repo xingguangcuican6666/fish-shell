@@ -40,16 +40,22 @@ use crate::{
 };
 use fish_common::{UnescapeStringStyle, unescape_string};
 use fish_wcstringutil::{subsequence_in_string, trim_in_place};
-use fish_widestring::{ANY_STRING, bytes2wcstring, cstr2wcstring, subslice_position};
+#[cfg(unix)]
+use fish_widestring::cstr2wcstring;
+#[cfg(windows)]
+use fish_widestring::str2wcstring;
+use fish_widestring::{ANY_STRING, bytes2wcstring, subslice_position};
 use lru::LruCache;
 use rand::RngExt as _;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::mem::MaybeUninit;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::{CStr, CString},
     fs::File,
     io::{BufRead, BufWriter, Write as _},
-    mem::MaybeUninit,
     num::NonZeroUsize,
     ops::ControlFlow,
     sync::{Arc, Mutex, MutexGuard},
@@ -91,6 +97,7 @@ pub enum SearchDirection {
     Backward,
 }
 
+#[cfg(unix)]
 use super::file::time_to_seconds;
 
 /// This is the history session ID we use by default if the user has not set env var fish_history.
@@ -1114,11 +1121,25 @@ fn format_history_record(
     color_enabled: bool,
 ) -> WString {
     let mut result = WString::new();
+    // Windows has no strftime()/localtime_r(); `crate::win32::strftime_local` implements the
+    // documented conversion directives on top of SYSTEMTIME.
+    #[cfg(windows)]
+    if let Some(show_time_format) = show_time_format {
+        if let Some(text) =
+            crate::win32::strftime_local(show_time_format, item.last_added_timestamp())
+        {
+            result.push_utfstr(&str2wcstring(&text));
+        }
+    }
+    #[cfg(unix)]
     let seconds = time_to_seconds(item.last_added_timestamp());
     // This warns for musl, but the warning is useless to us - there is nothing we can or should do.
+    #[cfg(unix)]
     #[allow(deprecated)]
     let seconds = seconds as libc::time_t;
+    #[cfg(unix)]
     let mut timestamp = MaybeUninit::uninit();
+    #[cfg(unix)]
     if let Some(show_time_format) = show_time_format.and_then(|s| CString::new(s).ok()) {
         if !unsafe { libc::localtime_r(&seconds, timestamp.as_mut_ptr()).is_null() } {
             const MAX_TIMESTAMP_LENGTH: usize = 100;

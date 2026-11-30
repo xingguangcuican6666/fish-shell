@@ -9,12 +9,16 @@ use crate::proc::{
     JobControl, get_job_control_mode, get_login, is_interactive_session, set_job_control_mode,
 };
 use crate::reader::reader_in_interactive_read;
+#[cfg(unix)]
 use crate::tty_handoff::{TERMINAL_OS_NAME, get_scroll_content_up_capability, xtversion};
 use crate::wutil::{self, waccess, wbasename, wdirname, wrealpath};
 use cfg_if::cfg_if;
 use fish_feature_flags::{self as features, feature_test};
+#[cfg(windows)]
+use fish_sys::windows::AccessFlags;
 use fish_util::wcsfilecmp_glob;
 use fish_widestring::{bytes2wcstring, osstr2wcstring, str2wcstring, wcs2bytes};
+#[cfg(unix)]
 use nix::unistd::AccessFlags;
 use rust_embed::RustEmbed;
 
@@ -544,7 +548,12 @@ pub fn status(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
                     .finish(streams);
                 return Err(STATUS_INVALID_ARGS);
             }
-            return if get_scroll_content_up_capability() == Some(true) {
+            #[cfg(unix)]
+            let has_scroll_content_up = get_scroll_content_up_capability() == Some(true);
+            // Terminal query protocols are not implemented on Windows yet.
+            #[cfg(windows)]
+            let has_scroll_content_up = false;
+            return if has_scroll_content_up {
                 Ok(SUCCESS)
             } else {
                 Err(STATUS_CMD_ERROR)
@@ -717,14 +726,30 @@ pub fn status(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
                     streams.out.appendln(&result);
                 }
                 Terminal => {
-                    let xtversion = xtversion().unwrap_or_default();
-                    streams.out.appendln(xtversion);
+                    #[cfg(unix)]
+                    {
+                        let xtversion = xtversion().unwrap_or_default();
+                        streams.out.appendln(xtversion);
+                    }
+                    // We do not implement terminal queries on Windows yet.
+                    #[cfg(windows)]
+                    {
+                        streams.out.appendln("");
+                    }
                 }
                 TerminalOs => {
-                    let Some(Some(terminal_os_name)) = TERMINAL_OS_NAME.get() else {
+                    #[cfg(unix)]
+                    {
+                        let Some(Some(terminal_os_name)) = TERMINAL_OS_NAME.get() else {
+                            return Err(STATUS_CMD_ERROR);
+                        };
+                        streams.out.appendln(first_line(terminal_os_name));
+                    }
+                    // We do not implement terminal queries on Windows yet.
+                    #[cfg(windows)]
+                    {
                         return Err(STATUS_CMD_ERROR);
-                    };
-                    streams.out.appendln(first_line(terminal_os_name));
+                    }
                 }
                 JobControl | Features | TestFeature | GetFile | ListFiles | Language
                 | TestTerminalFeature => {
@@ -737,6 +762,7 @@ pub fn status(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
     Ok(SUCCESS)
 }
 
+#[cfg(unix)]
 fn first_line(s: &wstr) -> &wstr {
     &s[..s.chars().position(|c| c == '\n').unwrap_or(s.len())]
 }

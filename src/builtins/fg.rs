@@ -1,20 +1,35 @@
 //! Implementation of the fg builtin.
 
+#[cfg(unix)]
 use crate::builtins::Error;
+use crate::err_str;
+#[cfg(unix)]
 use crate::fds::make_fd_blocking;
+#[cfg(unix)]
 use crate::parser::ParserEnvSetMode;
+#[cfg(unix)]
 use crate::reader::{reader_save_screen_state, reader_write_title};
+#[cfg(unix)]
 use crate::tokenizer::tok_command;
-use crate::{env::EnvMode, tty_handoff::TtyHandoff};
-use crate::{err_fmt, err_str};
+#[cfg(unix)]
+use crate::tty_handoff::TtyHandoff;
+#[cfg(unix)]
+use crate::{env::EnvMode, err_fmt};
+#[cfg(unix)]
 use fish_common::STDIN_FD;
-use fish_util::perror;
+#[cfg(unix)]
 use libc::STDIN_FILENO;
+#[cfg(unix)]
+use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::termios::{self, tcsetattr};
 
 use super::prelude::*;
+#[cfg(unix)]
+use crate::wutil::perror_nix;
 
 /// Builtin for putting a job in the foreground.
+#[cfg(unix)]
 pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
     let opts = HelpOnlyCmdOpts::parse(argv, parser, streams)?;
 
@@ -142,7 +157,7 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         if job_group.wants_terminal() && tmodes.is_some() {
             let tmodes = tmodes.as_ref().unwrap();
             if tcsetattr(STDIN_FD, termios::SetArg::TCSADRAIN, tmodes).is_err() {
-                perror("tcsetattr");
+                perror_nix("tcsetattr", Errno::last());
             }
         }
     }
@@ -155,6 +170,118 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         handoff.save_tty_modes();
     }
     if resumed {
+        Ok(SUCCESS)
+    } else {
+        Err(STATUS_CMD_ERROR)
+    }
+}
+
+/// Builtin for putting a job in the foreground.
+///
+/// Windows has no terminal foreground process group and no way to resume a stopped job: children
+/// run with fish's own console handles, so a background child is never detached from the console
+/// and `Ctrl-C` reaches it directly. What remains useful is waiting for the selected background
+/// job to finish and reporting its status, which is what this does.
+#[cfg(windows)]
+pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
+    use crate::proc::Job;
+    use std::rc::Rc;
+
+    let opts = HelpOnlyCmdOpts::parse(argv, parser, streams)?;
+
+    let Some(&cmd) = argv.first() else {
+        return Err(STATUS_INVALID_ARGS);
+    };
+
+    if opts.print_help {
+        builtin_print_help(parser, streams, cmd);
+        return Ok(SUCCESS);
+    }
+
+    let optind = opts.optind;
+    let job: Option<Rc<Job>>;
+    let job_pos: Option<usize>;
+    if optind == argv.len() {
+        // Like Unix: select the last constructed job that can be brought to the foreground.
+        let found = parser.jobs().iter().enumerate().find_map(|(pos, job)| {
+            (job.is_constructed()
+                && !job.is_completed()
+                && !job.is_foreground()
+                && job.wants_job_control())
+            .then(|| (pos, job.clone()))
+        });
+        let Some((pos, j)) = found else {
+            err_str!(crate::builtins::Error::NO_SUITABLE_JOBS)
+                .cmd(cmd)
+                .finish(streams);
+            return Err(STATUS_INVALID_ARGS);
+        };
+        job_pos = Some(pos);
+        job = Some(j);
+    } else if optind + 1 < argv.len() {
+        let mut found_job = false;
+        if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
+            found_job = parser.job_get_from_pid(pid).is_some();
+        }
+        let err = if found_job {
+            err_str!("Ambiguous job")
+        } else {
+            err_fmt!("'%s' is not a job", argv[optind])
+        };
+        err.cmd(cmd).full_trailer(parser).finish(streams);
+        job = None;
+        job_pos = None;
+    } else {
+        match parse_pid(streams, cmd, argv[optind]) {
+            Ok(pid) => {
+                let j = parser.job_get_with_index_from_pid(pid);
+                match j {
+                    Some((pos, j)) if j.is_constructed() && !j.is_completed() => {
+                        job_pos = Some(pos);
+                        job = Some(j);
+                    }
+                    _ => {
+                        err_fmt!("No suitable job: %d", pid)
+                            .cmd(cmd)
+                            .finish(streams);
+                        job_pos = None;
+                        job = None;
+                    }
+                }
+            }
+            Err(_err) => {
+                job_pos = None;
+                job = None;
+                builtin_print_error_trailer(parser, streams.err, cmd);
+            }
+        }
+    }
+
+    let (Some(job), Some(job_pos)) = (job, job_pos) else {
+        return Err(STATUS_INVALID_ARGS);
+    };
+
+    if streams.err_is_redirected {
+        streams
+            .err
+            .appendln(&wgettext_fmt!(FG_MSG, job.job_id(), job.command()));
+    } else {
+        // If we aren't redirecting, send output to real stderr, since stuff in sb_err won't get
+        // printed until the command finishes.
+        eprintf!("%s\n", wgettext_fmt!(FG_MSG, job.job_id(), job.command()));
+    }
+
+    // Provide value for `status current-command` and `status current-commandline`.
+    let ft = crate::tokenizer::tok_command(job.command());
+    if !ft.is_empty() {
+        parser.libdata_mut().status_vars.command = ft.clone();
+        parser.libdata_mut().status_vars.commandline = job.command().to_owned();
+    }
+
+    parser.job_promote_at(job_pos);
+    job.group().set_is_foreground(true);
+    job.continue_job(parser, /*block_io=*/ None);
+    if job.is_completed() {
         Ok(SUCCESS)
     } else {
         Err(STATUS_CMD_ERROR)

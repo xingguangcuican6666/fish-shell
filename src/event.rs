@@ -552,7 +552,7 @@ pub fn fire_delayed(parser: &mut Parser) {
 
         // HACK: The only variables we change in response to a *signal* are $COLUMNS and $LINES.
         // Do that now.
-        if sig == libc::SIGWINCH {
+        if sig.code() == crate::signal::SIGWINCH_VALUE {
             reader_update_termsize(parser);
         }
         let event = Event {

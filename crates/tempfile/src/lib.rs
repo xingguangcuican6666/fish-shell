@@ -107,9 +107,25 @@ pub fn new_file() -> std::io::Result<TempFile> {
 /// On success, a [`TempDir`] is returned.
 /// When this struct is dropped, the backing directory, including all its contents, will be deleted.
 pub fn new_dir() -> std::io::Result<TempDir> {
-    let template = std::env::temp_dir().join("fish_tmp_XXXXXX");
-    let path = nix::unistd::mkdtemp(&template)?;
-    Ok(TempDir { path })
+    #[cfg(unix)]
+    {
+        let template = std::env::temp_dir().join("fish_tmp_XXXXXX");
+        let path = nix::unistd::mkdtemp(&template)?;
+        Ok(TempDir { path })
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no mkdtemp; emulate it with `create_dir` retried on collision.
+        let mut i = 0;
+        loop {
+            let path = std::env::temp_dir().join(random_filename(OsString::from("fish_tmp_")));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(TempDir { path }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && i < 100 => i += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

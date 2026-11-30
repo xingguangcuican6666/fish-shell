@@ -24,6 +24,7 @@ fish-color = { path = "crates/color" }
 fish-common = { path = "crates/common" }
 fish-fallback = { path = "crates/fallback" }
 fish-feature-flags = { path = "crates/feature-flags" }
+fish-sys = { path = "crates/fish-sys" }
 fish-fluent = { path = "crates/fluent" }
 fish-fluent-extraction = { path = "crates/fluent-extraction" }
 fish-gettext = { path = "crates/gettext" }
@@ -31,12 +32,20 @@ fish-gettext-extraction = { path = "crates/gettext-extraction" }
 fish-gettext-maps = { path = "crates/gettext-maps" }
 fish-gettext-mo-file-parser = { path = "crates/gettext-mo-file-parser" }
 fish-localization = { path = "crates/localization" }
-fish-printf = { path = "crates/printf", features = ["widestring"] }
+fish-printf = { path = "crates/printf", features = ["widestring", "fish-sys"] }
 fish-tempfile = { path = "crates/tempfile" }
 fish-util = { path = "crates/util" }
 fish-wcstringutil = { path = "crates/wcstringutil" }
 fish-wgetopt = { path = "crates/wgetopt" }
 fish-widecharwidth = { path = "crates/widecharwidth" }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_System_Threading",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Time",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
 fish-widestring = { path = "crates/widestring" }
 fluent = { git = "https://github.com/projectfluent/fluent-rs", rev = "0f87afbbc3fe7d20c61a3fc75cb5d0e123aefdda" }
 # https://codeberg.org/danielrainer/fluent-ftl-tools
@@ -129,6 +138,7 @@ fish-gettext = { workspace = true, optional = true }
 fish-gettext-extraction = { workspace = true, optional = true }
 fish-localization = { workspace = true, optional = true }
 fish-printf.workspace = true
+fish-sys.workspace = true
 fish-tempfile.workspace = true
 fish-util.workspace = true
 fish-wcstringutil.workspace = true
@@ -152,6 +162,7 @@ xterm-color.workspace = true
 portable-atomic.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 rust-embed = { workspace = true, features = [
   "deterministic-timestamps",
   "debug-embed",

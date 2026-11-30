@@ -9,11 +9,57 @@
 
 use std::ops::ControlFlow;
 
-use libc::{STDIN_FILENO, VEOF, VINTR};
+#[cfg(windows)]
+use crate::fds::RawFd;
+#[cfg(unix)]
+use libc::{SIGHUP, STDIN_FILENO, VEOF, VINTR};
+#[cfg(windows)]
+const STDIN_FILENO: RawFd = 0;
+#[cfg(windows)]
+const VEOF: usize = 4;
+#[cfg(windows)]
+const VINTR: usize = 0;
+/// No SIGHUP on Windows; use the conventional POSIX number for the synthetic "terminal went
+/// away" exit signal.
+#[cfg(windows)]
+const SIGHUP: i32 = 1;
 
+#[cfg(unix)]
+use crate::common::shell_modes;
+#[cfg(windows)]
+use modes::shell_modes;
+#[cfg(windows)]
+mod modes {
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Windows has no termios. This carries just the control characters `fish_key_reader`
+    /// inspects, filled with the CRT defaults.
+    pub struct ShellModes {
+        pub control_chars: [u8; 32],
+    }
+
+    static SHELL_MODES: Mutex<ShellModes> = Mutex::new(ShellModes {
+        control_chars: DEFAULT_CONTROL_CHARS,
+    });
+
+    /// ^C (VINTR) and ^D (VEOF), matching the Unix defaults.
+    const DEFAULT_CONTROL_CHARS: [u8; 32] = {
+        let mut cc = [0_u8; 32];
+        cc[0] = 3; // VINTR
+        cc[4] = 4; // VEOF
+        cc
+    };
+
+    pub fn shell_modes() -> MutexGuard<'static, ShellModes> {
+        SHELL_MODES.lock().unwrap()
+    }
+}
+
+#[cfg(unix)]
+use crate::tty_handoff::TtyHandoff;
 use crate::{
     builtins::Error,
-    common::{PROGRAM_NAME, get_program_name, shell_modes},
+    common::{PROGRAM_NAME, get_program_name},
     env::{EnvStack, Environment as _, env_init},
     err_fmt, err_str,
     input::{
@@ -31,7 +77,6 @@ use crate::{
         signal_safe_reader_set_exit_signal, terminal_init,
     },
     threads, topic_monitor,
-    tty_handoff::TtyHandoff,
 };
 use fish_wgetopt::{ArgType, WGetopter, WOption, wopt};
 use fish_widestring::osstr2wcstring;
@@ -90,14 +135,17 @@ fn process_input(
     let mut recent_chars = vec![];
     streams.err.appendln("Press a key:\n");
 
+    // Windows has no tty handoff; the console simply stays with us.
+    #[cfg(unix)]
     let mut handoff = TtyHandoff::new(|| {});
+    #[cfg(unix)]
     handoff.enable_tty_protocols();
 
     while (!first_char_seen || continuous_mode) && !check_exit_loop_maybe_warning(None) {
         use QueryResultEvent::*;
         let kevt = match input_queue.readch() {
             CharEvent::Implicit(ImplicitEvent::Eof) => {
-                signal_safe_reader_set_exit_signal(libc::SIGHUP);
+                signal_safe_reader_set_exit_signal(SIGHUP);
                 continue;
             }
             CharEvent::Key(kevt) => kevt,
@@ -285,10 +333,17 @@ pub fn main() {
 }
 
 fn throwing_main() -> i32 {
+    #[cfg(windows)]
+    use crate::fds::RawFd;
     use crate::io::FdOutputStream;
     use crate::io::IoChain;
     use crate::io::OutputStream::Fd;
+    #[cfg(unix)]
     use libc::{STDERR_FILENO, STDOUT_FILENO};
+    #[cfg(windows)]
+    const STDERR_FILENO: RawFd = 2;
+    #[cfg(windows)]
+    const STDOUT_FILENO: RawFd = 1;
 
     set_interactive_session(true);
     topic_monitor::init();

@@ -1,7 +1,9 @@
 use crate::common::{BUILD_DIR, get_program_name};
 use crate::{flog, flogf};
 use fish_build_helper::workspace_root;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -181,6 +183,7 @@ fn compute_fish_path() -> FishPath {
         return Absolute(path);
     }
 
+    #[cfg_attr(windows, allow(unused_mut))]
     let Ok(mut path) = std::env::current_exe() else {
         return LookUpInPath;
     };
@@ -190,6 +193,7 @@ fn compute_fish_path() -> FishPath {
     // When /proc/self/exe points to a file that was deleted (or overwritten on update!)
     // then linux adds a " (deleted)" suffix.
     // If that's not a valid path, let's remove that awkward suffix.
+    #[cfg(unix)]
     if !path.exists() {
         if let (Some(filename), Some(parent)) = (path.file_name(), path.parent()) {
             if let Some(corrected_filename) = filename

@@ -50,9 +50,17 @@ use crate::{
     trace::{trace_if_enabled, trace_if_enabled_with_args},
     wildcard::wildcard_match,
 };
+#[cfg(windows)]
+use fish_common::{STDERR_FILENO, STDOUT_FILENO};
 use fish_common::{ScopeGuard, escape, help_section, truncate_at_nul};
 use fish_widestring::WExt as _;
+#[cfg(unix)]
 use libc::{EXIT_SUCCESS, STDERR_FILENO, STDOUT_FILENO, c_int};
+#[cfg(windows)]
+use std::os::raw::c_int;
+#[cfg(windows)]
+const EXIT_SUCCESS: c_int = 0;
+#[cfg(unix)]
 use nix::errno::Errno;
 use std::{io::ErrorKind, rc::Rc, sync::Arc};
 
@@ -258,7 +266,11 @@ impl ExecutionContext {
             // but this mainly applies to EACCES. We could also feasibly get:
             // ELOOP
             // ENAMETOOLONG
-            if matches!(Errno::try_from(err), Ok(Errno::ENOTDIR)) {
+            #[cfg(unix)]
+            let not_a_directory = matches!(Errno::try_from(err), Ok(Errno::ENOTDIR));
+            #[cfg(windows)]
+            let not_a_directory = false;
+            if not_a_directory {
                 // If the original command did not include a "/", assume we found it via $PATH.
                 let src = self.node_source(&statement.command);
                 if !src.contains('/') {
@@ -771,16 +783,36 @@ impl ExecutionContext {
                 }
 
                 if !use_implicit_cd {
-                    return self.handle_command_not_found(
-                        ctx,
-                        if external_cmd.path.is_empty() {
-                            &cmd
-                        } else {
-                            &external_cmd.path
-                        },
-                        statement,
-                        std::io::Error::from(external_cmd.err.unwrap()),
-                    );
+                    // `command foo`: POSIX shells fall back to the builtin when no external `foo`
+                    // exists. On Unix that happens in the child after a failed execve(); Windows
+                    // has no such fallback, so retype the process here - it has to be known before
+                    // the job is put together. (The `cfg` must not wrap the whole `if`: that would
+                    // also drop the not-found handling below on the other platform.)
+                    let builtin_fallback = {
+                        #[cfg(windows)]
+                        {
+                            statement.decoration() == StatementDecoration::Command
+                                && builtin_exists(&cmd)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            false
+                        }
+                    };
+                    if builtin_fallback {
+                        process_type = ProcessType::Builtin;
+                    } else {
+                        return self.handle_command_not_found(
+                            ctx,
+                            if external_cmd.path.is_empty() {
+                                &cmd
+                            } else {
+                                &external_cmd.path
+                            },
+                            statement,
+                            std::io::Error::from(external_cmd.err.unwrap()),
+                        );
+                    }
                 }
             }
             path

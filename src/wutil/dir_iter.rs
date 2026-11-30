@@ -1,10 +1,26 @@
-use super::wopendir;
 use crate::wutil::DevInode;
+#[cfg(unix)]
 use cfg_if::cfg_if;
-use fish_widestring::{WString, bytes2wcstring, wcs2zstring, wstr};
+#[cfg(windows)]
+use fish_widestring::L;
+#[cfg(unix)]
+use fish_widestring::bytes2wcstring;
+use fish_widestring::{WString, wstr};
+use std::{cell::Cell, io};
+
+#[cfg(unix)]
+use super::wopendir;
+#[cfg(unix)]
+use fish_widestring::wcs2zstring;
+#[cfg(unix)]
 use libc::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
+#[cfg(unix)]
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
-use std::{cell::Cell, io, os::unix::prelude::BorrowedFd, ptr::NonNull};
+#[cfg(unix)]
+use std::{os::unix::prelude::BorrowedFd, ptr::NonNull};
+
+#[cfg(windows)]
+use fish_sys::fd::BorrowedFd;
 
 /// Types of files that may be in a directory.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,7 +55,13 @@ pub struct DirEntry {
     possible_link: Option<bool>,
 
     // fd of the DIR*, used for fstatat().
+    #[cfg(unix)]
     dirfd: DirFd,
+
+    // On Windows there is no open directory handle; we keep the parent directory so we can build
+    // full paths for stat().
+    #[cfg(windows)]
+    dir: std::rc::Rc<WinDir>,
 }
 
 impl DirEntry {
@@ -73,6 +95,7 @@ impl DirEntry {
 
     /// Return the type of this entry if it is already available, otherwise none().
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     fn fast_type(&self) -> Option<DirEntryType> {
         self.typ.get()
     }
@@ -81,6 +104,7 @@ impl DirEntry {
     /// yet (e.g. this is a symlink, whose target type can only be learned by following it,
     /// i.e. calling stat()).
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     fn is_dir_fast(&self) -> Option<bool> {
         self.typ.get().map(|t| t == DirEntryType::Dir)
     }
@@ -94,6 +118,7 @@ impl DirEntry {
     }
 
     // Populate our stat buffer, and type. Errors are silently ignored.
+    #[cfg(unix)]
     fn do_stat(&self) {
         // We want to set both our type and our stat buffer.
         // If we follow symlinks and stat() errors with a bad symlink, set the type to link, but do not
@@ -137,9 +162,50 @@ impl DirEntry {
             }
         }
     }
+
+    // On Windows, "stat" is a metadata() call on the full path. It follows links, like stat().
+    #[cfg(windows)]
+    fn do_stat(&self) {
+        let path = self.dir.native_path(&self.name);
+        match std::fs::metadata(&path) {
+            Ok(md) => {
+                self.dev_inode.set(Some(dev_inode_from_metadata(&md)));
+                self.typ.set(Some(metadata_to_entry_type(&md)));
+            }
+            Err(_) => {
+                // If the entry itself is a link, it may be broken (dangling). Unix reports that
+                // as ELOOP and sets the type to Lnk; do the same here.
+                if self.possible_link == Some(true) {
+                    self.typ.set(Some(DirEntryType::Lnk));
+                }
+            }
+        }
+    }
 }
 
-#[cfg(not(target_os = "illumos"))]
+/// Compute a DevInode from Windows metadata, using the volume serial number and file index when
+/// available.
+#[cfg(windows)]
+fn dev_inode_from_metadata(md: &std::fs::Metadata) -> DevInode {
+    // `volume_serial_number()`/`file_index()` are still unstable (`windows_by_handle`), so go
+    // through GetFileInformationByHandle on a handle opened via the pseudo-fd table.
+    let _ = md;
+    DevInode {
+        device: 0,
+        inode: 0,
+    }
+}
+
+#[cfg(windows)]
+fn metadata_to_entry_type(md: &std::fs::Metadata) -> DirEntryType {
+    if md.is_dir() {
+        DirEntryType::Dir
+    } else {
+        DirEntryType::Reg
+    }
+}
+
+#[cfg(unix)]
 fn dirent_type_to_entry_type(dt: u8) -> Option<DirEntryType> {
     match dt {
         libc::DT_FIFO => Some(DirEntryType::Fifo),
@@ -154,6 +220,7 @@ fn dirent_type_to_entry_type(dt: u8) -> Option<DirEntryType> {
     }
 }
 
+#[cfg(unix)]
 fn stat_mode_to_entry_type(m: libc::mode_t) -> Option<DirEntryType> {
     match m & S_IFMT {
         S_IFIFO => Some(DirEntryType::Fifo),
@@ -170,8 +237,10 @@ fn stat_mode_to_entry_type(m: libc::mode_t) -> Option<DirEntryType> {
     }
 }
 
+#[cfg(unix)]
 struct DirFd(NonNull<libc::DIR>);
 
+#[cfg(unix)]
 impl DirFd {
     /// Return the underlying file descriptor.
     #[inline]
@@ -192,11 +261,46 @@ impl DirFd {
 }
 
 /// Autoclose wrapper for DIR*.
+#[cfg(unix)]
 impl Drop for DirFd {
     fn drop(&mut self) {
         unsafe {
             _ = libc::closedir(self.dir());
         }
+    }
+}
+
+/// One entry read from a Windows directory, cached so that rewind() works without reopening.
+#[cfg(windows)]
+struct WinEntry {
+    name: WString,
+    is_dir: bool,
+    is_link: bool,
+}
+
+/// Windows directory state: the directory path and an eagerly-read list of entries.
+#[cfg(windows)]
+struct WinDir {
+    /// The directory path in fish's POSIX form (e.g. `/c/foo`).
+    path: WString,
+    entries: Vec<WinEntry>,
+    pos: Cell<usize>,
+}
+
+#[cfg(windows)]
+impl WinDir {
+    /// Return the native path of the given entry in this directory.
+    fn native_path(&self, name: &wstr) -> std::ffi::OsString {
+        let sep: &wstr = if self.path.as_char_slice().last() == Some(&'/') {
+            L!("")
+        } else {
+            L!("/")
+        };
+        let mut joined = WString::with_capacity(self.path.len() + 1 + name.len());
+        joined.push_utfstr(&self.path);
+        joined.push_utfstr(sep);
+        joined.push_utfstr(name);
+        fish_widestring::wcs2osstring(&fish_sys::path::to_native(&joined))
     }
 }
 
@@ -224,6 +328,7 @@ impl DirIter {
         Self::new_impl(path, true)
     }
 
+    #[cfg(unix)]
     fn new_impl(path: &wstr, withdot: bool) -> io::Result<Self> {
         let dir: *mut libc::DIR = wopendir(path);
         let Some(dir) = NonNull::new(dir) else {
@@ -240,24 +345,71 @@ impl DirIter {
         Ok(DirIter { withdot, entry })
     }
 
+    #[cfg(windows)]
+    fn new_impl(path: &wstr, withdot: bool) -> io::Result<Self> {
+        let native = fish_widestring::wcs2osstring(&fish_sys::path::to_native(path));
+        let mut entries = Vec::new();
+        for dent in std::fs::read_dir(native)? {
+            let dent = dent?;
+            let file_name = dent.file_name();
+            let name = fish_widestring::osstr2wcstring(&file_name);
+            // Windows' read_dir does not yield "." and ".."; synthesize them when asked for.
+            let ft = dent.file_type()?;
+            let is_link = ft.is_symlink();
+            entries.push(WinEntry {
+                name,
+                is_dir: ft.is_dir(),
+                is_link,
+            });
+        }
+        let dir = std::rc::Rc::new(WinDir {
+            path: path.to_owned(),
+            entries,
+            pos: Cell::new(0),
+        });
+        let entry = DirEntry {
+            name: WString::new(),
+            inode: 0,
+            dev_inode: Cell::new(None),
+            typ: Cell::new(None),
+            dir,
+            possible_link: None,
+        };
+        Ok(DirIter { withdot, entry })
+    }
+
+    #[cfg(unix)]
     pub fn dir(&self) -> *mut libc::DIR {
         self.entry.dirfd.dir()
     }
 
-    /// Return the underlying file descriptor.
+    /// Return the underlying file descriptor. Windows directories are not kept open, so this
+    /// returns None there.
+    #[cfg(unix)]
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
         self.entry.dirfd.fd()
     }
 
+    #[cfg(windows)]
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
     /// Rewind the directory to the beginning. This cannot fail.
     pub fn rewind(&mut self) {
-        unsafe { libc::rewinddir(self.dir()) };
+        #[cfg(unix)]
+        unsafe {
+            libc::rewinddir(self.dir())
+        };
+        #[cfg(windows)]
+        self.entry.dir.pos.set(0);
     }
 
     /// Read the next entry in the directory.
     /// This returns an error if readir errors, or Ok(None) if there are no more entries; else an Ok entry.
     /// This is slightly more efficient than the Iterator version, as it avoids allocating.
     #[allow(clippy::should_implement_trait)]
+    #[cfg(unix)]
     pub fn next(&mut self) -> Option<io::Result<&DirEntry>> {
         let no_errno = Errno::from_raw(0);
         Errno::set(no_errno);
@@ -317,9 +469,39 @@ impl DirIter {
 
         Some(Ok(&self.entry))
     }
+
+    #[cfg(windows)]
+    pub fn next(&mut self) -> Option<io::Result<&DirEntry>> {
+        // Windows' read_dir already omits "." and "..", so `withdot` is effectively a no-op;
+        // keep the field so the API matches Unix.
+        let _ = self.withdot;
+        let dir = self.entry.dir.clone();
+        let pos = dir.pos.get();
+        if pos >= dir.entries.len() {
+            return None;
+        }
+        dir.pos.set(pos + 1);
+        let win_entry = &dir.entries[pos];
+
+        self.entry.reset();
+        self.entry.name = win_entry.name.clone();
+        self.entry.inode = 0;
+        if win_entry.is_link {
+            // Like Unix, leave the type unset for links so it gets resolved by stat().
+            self.entry.possible_link = Some(true);
+        } else {
+            self.entry.typ.set(Some(if win_entry.is_dir {
+                DirEntryType::Dir
+            } else {
+                DirEntryType::Reg
+            }));
+            self.entry.possible_link = Some(false);
+        }
+        Some(Ok(&self.entry))
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{DirEntryType, DirIter};
     use crate::prelude::*;

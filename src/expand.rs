@@ -31,12 +31,15 @@ use fish_common::{
 use fish_feature_flags::{FeatureFlag, feature_test};
 use fish_util::wcsfilecmp_glob;
 use fish_wcstringutil::{join_strings, trim};
+#[cfg(unix)]
+use fish_widestring::osstr2wcstring;
 use fish_widestring::{
     ANY_CHAR, ANY_STRING, ANY_STRING_RECURSIVE, BRACE_BEGIN, BRACE_END, BRACE_SEP, BRACE_SPACE,
     HOME_DIRECTORY, INTERNAL_SEPARATOR, PROCESS_EXPAND_SELF, SLICE_BEGIN, SLICE_END,
-    VARIABLE_EXPAND, VARIABLE_EXPAND_EMPTY, VARIABLE_EXPAND_SINGLE, osstr2wcstring,
+    VARIABLE_EXPAND, VARIABLE_EXPAND_EMPTY, VARIABLE_EXPAND_SINGLE,
 };
-use nix::unistd::{User, getpid};
+#[cfg(unix)]
+use nix::{unistd::User, unistd::getpid};
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum CmdsubstMode {
@@ -1226,8 +1229,17 @@ fn expand_home_directory(input: &mut WString, vars: &dyn Environment) {
         }
     } else {
         // POSIX-conforming usernames are ASCII-only
-        if let Ok(Some(userinfo)) = User::from_name(&username.to_string()) {
-            home = Some(osstr2wcstring(userinfo.dir));
+        #[cfg(unix)]
+        {
+            if let Ok(Some(userinfo)) = User::from_name(&username.to_string()) {
+                home = Some(osstr2wcstring(userinfo.dir));
+            }
+        }
+        // Windows has no passwd database to look other users up in; `~other` does not expand.
+        #[cfg(windows)]
+        {
+            let _ = &username;
+            let _ = &mut home;
         }
     }
 
@@ -1239,7 +1251,11 @@ fn expand_home_directory(input: &mut WString, vars: &dyn Environment) {
 /// Expand the %self escape. Note this can only come at the beginning of the string.
 fn expand_percent_self(input: &mut WString) {
     if input.as_char_slice().first() == Some(&PROCESS_EXPAND_SELF) {
-        input.replace_range(0..1, &getpid().as_raw().to_wstring());
+        #[cfg(unix)]
+        let pid = getpid().as_raw();
+        #[cfg(windows)]
+        let pid = std::process::id() as i32;
+        input.replace_range(0..1, &pid.to_wstring());
     }
 }
 
