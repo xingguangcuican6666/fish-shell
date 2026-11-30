@@ -42,6 +42,10 @@ use libc::{
 // `$status` values for "killed" processes agree with the names in `crate::signal`.
 #[cfg(windows)]
 const EXIT_SUCCESS: i32 = 0;
+
+/// The exit status Windows reports for a process terminated by Ctrl-C (`STATUS_CONTROL_C_EXIT`).
+#[cfg(windows)]
+const NTSTATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 #[cfg(windows)]
 const SIG_IGN: usize = 1;
 #[cfg(windows)]
@@ -388,7 +392,23 @@ impl ProcStatus {
         if self.signal_exited() {
             128 + self.signal_code()
         } else if self.normal_exited() {
-            self.exit_code() as i32
+            // NOTE(windows): this saturates. `set -U` itself reports success; the difference
+            // between "exited with 0xC000013A" (Ctrl-C, reported as 130) and "exited with 130"
+            // is not observable in `$status`. Use `$pipestatus`/`jobs` display for the raw code.
+            {
+                #[cfg(windows)]
+                {
+                    let code = self.exit_code();
+                    if code == NTSTATUS_CONTROL_C_EXIT {
+                        return 128 + SIGINT;
+                    }
+                    code as i32
+                }
+                #[cfg(not(windows))]
+                {
+                    self.exit_code() as i32
+                }
+            }
         } else if self.stopped() {
             128 + self.stop_signal()
         } else {

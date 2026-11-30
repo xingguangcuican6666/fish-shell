@@ -766,10 +766,13 @@ fn create_dir<P: AsRef<std::path::Path>>(
 pub fn path_remoteness(path: &wstr) -> DirRemoteness {
     cfg_if! {
         if #[cfg(windows)] {
-            // TODO(windows-port): the remoteness of a directory matters for lock granularity;
-            // report Unknown (treat as possibly remote) until volume flags are queried.
-            let _ = path;
-            DirRemoteness::Unknown
+            // The remoteness of a directory matters for lock granularity: locks are skipped on
+            // remote file systems, which do not provide reliable byte-range locking.
+            match crate::win32::volume_is_remote(path) {
+                Some(true) => DirRemoteness::Remote,
+                Some(false) => DirRemoteness::Local,
+                None => DirRemoteness::Unknown,
+            }
         } else if #[cfg(unix)] {
     cfg_if! {
         // illumos doesn't have statfs and MNT_LOCAL doesn't work for statvfs

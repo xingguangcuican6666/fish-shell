@@ -252,3 +252,41 @@ fn day_of_year(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> u32 {
     }
     day
 }
+
+/// Whether `path` lives on a network/remote volume, or `None` if it cannot be determined.
+///
+/// This consults the drive type (DRIVE_REMOTE covers UNC paths and mapped network drives) and, for
+/// fixed drives, the `FILE_REMOTE_DEVICE` volume flag (covers e.g. DFS or SMB redirectors mounted as
+/// a local-looking drive).
+pub fn volume_is_remote(path: &fish_widestring::wstr) -> Option<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+
+    // DRIVE_REMOTE and FILE_REMOTE_DEVICE are not exported by windows-sys 0.61; use the documented
+    // values.
+    const DRIVE_REMOTE: u32 = 4;
+    const FILE_REMOTE_DEVICE: u32 = 0x10;
+
+    let native = fish_widestring::wcs2zstring(&fish_sys::path::to_native(path));
+    let drive_type = unsafe { GetDriveTypeW(native.as_wide_ptr()) };
+    if drive_type == DRIVE_REMOTE {
+        return Some(true);
+    }
+    let mut fs_flags = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            native.as_wide_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        // Unknown drive type or an unmapped path: let the caller treat it as unknown.
+        return None;
+    }
+    Some(fs_flags & FILE_REMOTE_DEVICE != 0)
+}
