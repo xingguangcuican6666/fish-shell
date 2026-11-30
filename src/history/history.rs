@@ -41,6 +41,8 @@ use crate::{
 use fish_common::{UnescapeStringStyle, unescape_string};
 use fish_wcstringutil::{subsequence_in_string, trim_in_place};
 use fish_widestring::{ANY_STRING, bytes2wcstring, subslice_position};
+#[cfg(windows)]
+use fish_widestring::str2wcstring;
 #[cfg(unix)]
 use fish_widestring::cstr2wcstring;
 #[cfg(unix)]
@@ -95,6 +97,7 @@ pub enum SearchDirection {
     Backward,
 }
 
+#[cfg(unix)]
 use super::file::time_to_seconds;
 
 /// This is the history session ID we use by default if the user has not set env var fish_history.
@@ -1118,10 +1121,15 @@ fn format_history_record(
     color_enabled: bool,
 ) -> WString {
     let mut result = WString::new();
-    // On Windows there is no strftime()/localtime_r(); TODO(windows-port) format the timestamp
-    // manually (GetDateFormatEx/GetTimeFormatEx) instead of dropping the time prefix.
+    // Windows has no strftime()/localtime_r(); `crate::win32::strftime_local` implements the
+    // documented conversion directives on top of SYSTEMTIME.
     #[cfg(windows)]
-    let _ = (&show_time_format, time_to_seconds(item.last_added_timestamp()));
+    if let Some(show_time_format) = show_time_format {
+        if let Some(text) = crate::win32::strftime_local(show_time_format, item.last_added_timestamp())
+        {
+            result.push_utfstr(&str2wcstring(&text));
+        }
+    }
     #[cfg(unix)]
     let seconds = time_to_seconds(item.last_added_timestamp());
     // This warns for musl, but the warning is useless to us - there is nothing we can or should do.
