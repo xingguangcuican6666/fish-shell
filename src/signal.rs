@@ -694,6 +694,9 @@ mod windows {
         // is what actually orders the handoff.
         CANCELLATION_SIGNAL.store(SIGINT, Ordering::Relaxed);
         CANCEL_PENDING.store(true, Ordering::Relaxed);
+        // Like the Unix handler: let the reader know it was interrupted, so it can run the
+        // equivalent of the `cancel-commandline` binding. This is a plain atomic store.
+        crate::reader::signal_safe_reader_handle_sigint();
         console::wake();
         1 // Handled: keep fish (and the job it is waiting for) alive.
     }

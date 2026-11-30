@@ -306,7 +306,14 @@ impl FdReadableSet {
                 Some(ms) => ms.min(50).min(u32::MAX as u128 - 1) as u32,
             };
             let start = std::time::Instant::now();
-            if fish_sys::wait_readable(first, slice).unwrap_or(false) {
+            let readable = fish_sys::wait_readable(first, slice).unwrap_or(false);
+            if readable {
+                // The console handle is signalled by *pending input records*, and a Ctrl-C that
+                // the console turned into a control event can be waiting right next to them. Look
+                // for it before reporting readiness; otherwise the caller reads a key and the
+                // cancellation is never dispatched (the console control handler runs on another
+                // thread and only reports through the wake pipe).
+                crate::signal::signal_dispatch_pending();
                 break true;
             }
             if crate::signal::signal_dispatch_pending() {

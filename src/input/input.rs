@@ -865,6 +865,13 @@ pub(super) fn next_input_event(
         if fish_sys::console_input::take_resize() {
             return InputEventTrigger::Interrupted;
         }
+        // Ctrl-C is a console *control event*, not input: the handler thread only sets a flag and
+        // pokes the wake pipe. Turn it into the same interruption Unix gets from `select()`, so
+        // the reader can enqueue an interrupt key and run the normal `cancel` binding. Without
+        // this the reader would wait forever, as if the key had never been pressed.
+        if crate::signal::signal_dispatch_pending() {
+            return InputEventTrigger::Interrupted;
+        }
 
         let mut fdset = FdReadableSet::new();
         fdset.clear();

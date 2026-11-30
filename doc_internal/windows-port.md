@@ -98,6 +98,11 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
   **禁止在回调里 `topic_monitor::post()`**——Windows 的 Pipes 信号量按阻塞写实现，管道满会永久挂住 handler 线程。
 - 主线程 `signal_dispatch_pending()` 排空唤醒管道后投递 `Topic::SigHupIntTerm`；调用点：`SigChecker::check/wait`、子进程回收循环、`FdReadableSet::check_readable`（Windows 无 `poll()`，读等待按 ≤50ms 切片轮询）。
   若尚无 principal（`fish_key_reader` 这类不走 `topic_monitor::init` 的程序），用 `try_principal()` 跳过投递，只保留 `CANCELLATION_SIGNAL`。
+- 行编辑器里的 Ctrl-C：回调同时调 `signal_safe_reader_handle_sigint()`（和 Unix 的 handler 一样），
+  `next_input_event` 在控制台分支开头先看 `signal_dispatch_pending()`，有取消就返回 `Interrupted`，
+  于是走 `select_interrupted` → `enqueue_interrupt_key` → 普通 `cancel` 绑定（清行、打印 `^C`）。
+  注意**不能**只依赖 `console_input::pump` 的字节或 `FdReadableSet` 的超时：`PROCESSED_INPUT` 关掉后
+  控制台把 Ctrl-C 变成控制事件而不是输入记录，没人读它就永远不会被投递。
 - 子进程以完整进程组共享控制台，Ctrl-C 会广播给组内所有进程，因此**不需要** `CREATE_NEW_PROCESS_GROUP`。
 - 真机验收待做：Wine 的 `GenerateConsoleCtrlEvent` 返回 error 12，`wineconsole --backend=curses` 退出码 2，无法在 Wine 中验证 Ctrl-C。
 
