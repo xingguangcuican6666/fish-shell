@@ -277,6 +277,11 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
         name: L!("math"),
         func: math::math,
     },
+    #[cfg(windows)]
+    BuiltinData {
+        name: L!("mkdir"),
+        func: mkdir::mkdir,
+    },
     BuiltinData {
         name: L!("not"),
         func: builtin_generic,
@@ -356,6 +361,11 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
     BuiltinData {
         name: L!("ulimit"),
         func: ulimit::ulimit,
+    },
+    #[cfg(windows)]
+    BuiltinData {
+        name: L!("uname"),
+        func: uname::uname,
     },
     BuiltinData {
         name: L!("wait"),
@@ -520,6 +530,8 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "if" => wgettext!("Evaluate block if condition is true"),
         _ if name == "jobs" => wgettext!("Print currently running jobs"),
         _ if name == "math" => wgettext!("Evaluate math expressions"),
+        #[cfg(windows)]
+        _ if name == "mkdir" => wgettext!("Create directories"),
         _ if name == "not" => wgettext!("Negate exit status of job"),
         _ if name == "or" => wgettext!("Execute command if previous command failed"),
         _ if name == "path" => wgettext!("Handle paths"),
@@ -540,6 +552,8 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "true" => wgettext!("Return a successful result"),
         _ if name == "type" => wgettext!("Check if a thing is a thing"),
         _ if name == "ulimit" => wgettext!("Get/set resource usage limits"),
+        #[cfg(windows)]
+        _ if name == "uname" => wgettext!("Print system information"),
         _ if name == "wait" => wgettext!("Await background process completion"),
         _ if name == "while" => wgettext!("Perform a command multiple times"),
         _ => return None,

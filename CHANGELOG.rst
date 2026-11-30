@@ -28,6 +28,7 @@ Scripting improvements
 
 - ``argparse --unknown-arguments required`` now correctly consumes values of unknown long options when known option specifications are provided (:issue:`13077`).
 - ``disown`` now expands :ref:`job specifications <syntax-job-control>` like ``%1``, and autoloading it no longer defines or overwrites the ``wait`` function (:issue:`13113`).
+- ``mkdir`` and ``uname`` are now builtins on Windows, where neither exists as an executable. Other systems still use an external command of the same name.
 
 Regression fixes:
 -----------------

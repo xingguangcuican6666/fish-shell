@@ -57,6 +57,25 @@ check 'pipe into read' 'alpha beta' '
 check 'pipe into source' 'piped-ok' '
     echo "echo piped-ok" | source'
 
+# Windows has no mkdir executable; fish's startup scripts need `mkdir -p` to create the cache
+# directory, so the builtin must cover it.
+check 'mkdir -p from builtin' 'created 0' '
+    set d $__scratch/smoke-mkdir-(random)
+    mkdir -p $d/a/b
+    echo created $status'
+check 'mkdir is available' '1' '
+    type -q mkdir; and echo 1; or echo 0'
+
+# uname comes from the builtin on Windows; `__fish_uname` is what the prompt scripts call.
+check 'uname reports Windows_NT' 'Windows_NT' '
+    uname -s'
+check '__fish_uname is Windows_NT' 'Windows_NT' '
+    __fish_uname'
+check 'uname -r is an NT version' '1' '
+    string match -qr "^[0-9]+[.][0-9]+[.][0-9]+\$" -- (uname -r); and echo 1; or echo 0'
+check 'uname -m is a machine type' '1' '
+    contains -- (uname -m) x86_64 aarch64 i686 arm64; and echo 1; or echo 0'
+
 # Redirection, reading back through fish paths.
 check 'redirection round trip' 'first second' '
     set d $__scratch/smoke-(random)

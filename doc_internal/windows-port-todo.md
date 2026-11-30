@@ -2,6 +2,24 @@
 
 分支 `windows-p0-tier1`。按优先级排列；已完成项列在末尾便于对照。
 
+## 已完成（维护中）
+
+- **`mkdir` / `uname` 内建**：Windows 没有这两个可执行文件，而启动脚本
+  （`__fish_config_interactive` 的 `mkdir -p $__fish_cache_dir/generated_completions`、
+  `__fish_uname`）直接调用它们，原生构建启动即报 `Unknown command`。
+  - `src/builtins/mkdir.rs`：与 `uname` 一样**只在 Windows 注册**，支持 `-p/-v/-m/--version`；
+    创建目录走 `std::fs::create_dir[_all]`（`-m` 只做语法校验，Windows 目录没有权限位），
+    错误文本用 `FormatMessageW`（如 `Path not found`）。
+  - `src/builtins/uname.rs`：仅 Windows 注册。字段取自 `win32::os_info`——NT 版本
+    （`major.minor.build`）读注册表 `SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+    （`CurrentMajorVersionNumber`/`CurrentBuildNumber`），架构与计算机名读环境变量
+    （`PROCESSOR_ARCHITEW6432`/`COMPUTERNAME`），`-s` 为 `Windows_NT`（与 MSYS2/Cygwin 一致）。
+    无参数时与 POSIX 一致只输出系统名，`-a` 才输出全部字段。
+  - 不需要 `share/functions/` 包装层：内建只在 Windows 存在，Unix 上 `mkdir`/`uname` 仍解析到
+    外部命令；在 Windows 上直接解析到内建（`type -q` 为真）。
+  - 测试：`tests/checks/mkdir.fish`（用 `builtin mkdir`，非 Windows 自动跳过），
+    `tests/windows/smoke.fish` 增加 mkdir/uname 用例；Wine 下 smoke 全部通过。
+
 ## 已完成（2026-12-01，晚）
 
 - **`crates/fish-sys/src/windows.rs`：Win32 句柄是裸指针**，几乎每个函数都把它转交给

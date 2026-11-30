@@ -30,6 +30,8 @@ pub mod r#gettext;
 pub mod history;
 pub mod jobs;
 pub mod math;
+#[cfg(windows)]
+pub mod mkdir;
 pub mod path;
 pub mod printf;
 pub mod pwd;
@@ -46,6 +48,8 @@ pub mod test;
 pub mod r#true;
 pub mod r#type;
 pub mod ulimit;
+#[cfg(windows)]
+pub mod uname;
 pub mod wait;
 
 mod prelude {

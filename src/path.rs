@@ -250,6 +250,16 @@ pub fn path_get_paths(cmd: &wstr, vars: &dyn Environment) -> Vec<WString> {
     paths
 }
 
+/// Whether `path` starts with a drive root: `/c/...` on Windows, and never on Unix (where `/c` is
+/// an ordinary directory).
+pub fn is_drive_rooted_path(path: &wstr) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let chars = path.as_char_slice();
+    chars.len() >= 3 && chars[0] == '/' && chars[1].is_ascii_alphabetic() && chars[2] == '/'
+}
+
 /// Windows: if `path` was found through a drive mapping or the command has no extension, return
 /// its native form. The paths fish resolves reference fish's virtual root (`/c/windows/...`), but
 /// `CreateProcessW` and other Win32 APIs need the real drive form.

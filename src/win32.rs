@@ -445,3 +445,228 @@ fn reserve_scrolloff_row() {
 fn flog_console(what: &str) {
     crate::flogf!(error, "%s failed; the console may misbehave", what);
 }
+
+/// A readable form of a failed system call, for error messages.
+///
+/// `std::io::Error`'s own `Display` appends the numeric error code ("Access is denied. (os
+/// error 5)"); scripts and tests expect the plain system message, so ask `FormatMessageW` for it.
+/// Falls back to `err`'s text when there is no OS error code or no message for it.
+pub fn format_system_error(err: &std::io::Error) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
+    };
+
+    let Some(code) = err.raw_os_error() else {
+        return err.to_string();
+    };
+    let mut buf = [0u16; 512];
+    // A language id of 0 asks for the message in the user's default language.
+    let len = unsafe {
+        FormatMessageW(
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            std::ptr::null(),
+            code as u32,
+            0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null(),
+        )
+    };
+    if len == 0 {
+        return err.to_string();
+    }
+    // System messages end with "\r\n" (and usually a period); strip both for a POSIX-like look.
+    let text = String::from_utf16_lossy(&buf[..len as usize]);
+    text.trim().trim_end_matches('.').to_owned()
+}
+
+/// What `uname` reports on Windows.
+///
+/// POSIX has no equivalent of these calls: the version comes from the registry (the same values
+/// `winver` shows) and the machine from the environment, so no extra Win32 imports are needed.
+pub mod os_info {
+    /// The NT version and the marketing product name, as `uname -r` and `uname -v` want them.
+    #[derive(Debug, Clone, Default)]
+    pub struct SystemInfo {
+        pub major: u32,
+        pub minor: u32,
+        pub build: u32,
+        /// The registry's `ProductName`, when it could be read.
+        pub product_name: Option<String>,
+    }
+
+    impl SystemInfo {
+        /// The kernel release, e.g. `10.0.26100`.
+        pub fn kernel_release(&self) -> String {
+            format!("{}.{}.{}", self.major, self.minor, self.build)
+        }
+
+        /// The kernel version, e.g. `Windows 11 (Build 26100)`.
+        pub fn kernel_version(&self) -> String {
+            format!("{} (Build {})", self.product(), self.build)
+        }
+
+        /// The operating system name, e.g. `Windows 11` or `Windows Server 2022 Datacenter`.
+        pub fn product(&self) -> String {
+            // The registry's ProductName is accurate for server editions, but Windows 11 kept the
+            // "Windows 10" name there, so client editions go by the build number instead.
+            // (Build 22000 is the first Windows 11 build.)
+            let (major, minor) = (self.major, self.minor);
+            if let (10, 0) = (major, minor) {
+                if self.build >= 22000 {
+                    return "Windows 11".to_owned();
+                }
+                if !self
+                    .product_name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("Server"))
+                {
+                    return "Windows 10".to_owned();
+                }
+            }
+            if let Some(name) = &self.product_name {
+                return name.clone();
+            }
+            match (major, minor) {
+                (6, 3) => "Windows 8.1".to_owned(),
+                (6, 2) => "Windows 8".to_owned(),
+                (6, 1) => "Windows 7".to_owned(),
+                (6, 0) => "Windows Vista".to_owned(),
+                (5, 1) => "Windows XP".to_owned(),
+                (5, 0) => "Windows 2000".to_owned(),
+                _ => "Windows".to_owned(),
+            }
+        }
+    }
+
+    /// The registry key holding the version fields (`CurrentMajorVersionNumber` etc.).
+    const VERSION_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+
+    /// Read a string value from the version key.
+    fn registry_string(value_name: &str) -> Option<String> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS,
+        };
+        use windows_sys::Win32::System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+        };
+
+        let subkey: Vec<u16> = VERSION_KEY.encode_utf16().chain([0]).collect();
+        let value: Vec<u16> = value_name.encode_utf16().chain([0]).collect();
+        let mut buf = vec![0u16; 256];
+        loop {
+            let mut kind = 0u32;
+            let mut size = (buf.len() * 2) as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    subkey.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    &mut kind,
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            if status == ERROR_SUCCESS {
+                // REG_SZ sizes include the terminating NUL.
+                let chars = ((size as usize) / 2).min(buf.len());
+                let end = buf[..chars].iter().position(|&c| c == 0).unwrap_or(chars);
+                return Some(String::from_utf16_lossy(&buf[..end]));
+            }
+            if (status == ERROR_MORE_DATA || status == ERROR_INSUFFICIENT_BUFFER)
+                && size as usize > buf.len() * 2
+            {
+                buf.resize(size as usize / 2 + 1, 0);
+                continue;
+            }
+            return None;
+        }
+    }
+
+    /// Read a DWORD value from the version key.
+    fn registry_dword(value_name: &str) -> Option<u32> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+        };
+
+        let subkey: Vec<u16> = VERSION_KEY.encode_utf16().chain([0]).collect();
+        let value: Vec<u16> = value_name.encode_utf16().chain([0]).collect();
+        let mut data = 0u32;
+        let mut kind = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                &mut kind,
+                (&mut data as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (status == ERROR_SUCCESS).then_some(data)
+    }
+
+    /// The `CurrentVersion` string ("6.3", "10.0"), the only version source before Windows 10.
+    fn parse_current_version() -> Option<(u32, u32)> {
+        let version = registry_string("CurrentVersion")?;
+        let mut parts = version.split('.');
+        let major = parts.next()?.trim().parse().ok()?;
+        let minor = parts.next().unwrap_or("0").trim().parse().ok()?;
+        Some((major, minor))
+    }
+
+    /// Query the NT version, e.g. `10.0.26100`.
+    pub fn system_info() -> SystemInfo {
+        let (major, minor) = match (
+            registry_dword("CurrentMajorVersionNumber"),
+            registry_dword("CurrentMinorVersionNumber"),
+        ) {
+            (Some(major), Some(minor)) => (major, minor),
+            _ => parse_current_version().unwrap_or_default(),
+        };
+        // `CurrentBuildNumber` is a string; `CurrentBuild` exists on some old systems.
+        let build = registry_string("CurrentBuildNumber")
+            .or_else(|| registry_string("CurrentBuild"))
+            .and_then(|build| build.trim().parse().ok())
+            .unwrap_or(0);
+        let product_name = registry_string("ProductName");
+        SystemInfo {
+            major,
+            minor,
+            build,
+            product_name,
+        }
+    }
+
+    /// The machine type, e.g. `x86_64`.
+    ///
+    /// Windows exports the processor architecture as an environment variable. Prefer
+    /// `PROCESSOR_ARCHITEW6432`, which a 32-bit fish running under WOW64 also sees and which holds
+    /// the native machine, over `PROCESSOR_ARCHITECTURE`, which describes the process.
+    pub fn machine() -> String {
+        let native = std::env::var("PROCESSOR_ARCHITEW6432");
+        let arch = native
+            .or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE"))
+            .unwrap_or_default();
+        match arch.to_ascii_uppercase().as_str() {
+            "AMD64" => "x86_64".to_owned(),
+            "ARM64" => "aarch64".to_owned(),
+            "X86" => "i686".to_owned(),
+            "IA64" => "ia64".to_owned(),
+            "ARM" => "arm".to_owned(),
+            _ => std::env::consts::ARCH.to_owned(),
+        }
+    }
+
+    /// The kernel name Windows reports, the same string MSYS2 and Cygwin use.
+    pub const SYSTEM_NAME: &str = "Windows_NT";
+
+    /// The node name. Windows always puts the computer name in `COMPUTERNAME`.
+    pub fn nodename() -> Option<String> {
+        std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty())
+    }
+}
