@@ -87,23 +87,23 @@ check 'ls lists a directory' '2' '
     mkdir -p $d
     echo x > $d/a
     echo y > $d/b
-    ls $d | count
+    builtin ls $d | count
     command -q rm; and rm -rf $d
     true'
-check 'ls -a lists dot files' '1 2' '
+check 'ls -a lists dot files' '0 1' '
     set d $__scratch/smoke-lsa-(random)
     mkdir -p $d
     echo x > $d/.hidden
     echo y > $d/visible
-    echo (ls $d | count) (ls -a $d | count)
+    echo (builtin ls $d | string match -q .hidden; and echo 1; or echo 0) (builtin ls -a $d | string match -q .hidden; and echo 1; or echo 0)
     command -q rm; and rm -rf $d
     true'
 check 'ls reports a missing path' '1' '
-    ls $__scratch/does-not-exist-(random) 2>/dev/null; echo $status'
+    builtin ls $__scratch/does-not-exist-(random) 2>/dev/null; echo $status'
 check 'ls -F marks directories' '1' '
     set d $__scratch/smoke-lsf-(random)
     mkdir -p $d/sub
-    ls -F $d | string match -qr "^sub/\$"; and echo 1; or echo 0
+    builtin ls -F $d | string match -qr "^sub/\$"; and echo 1; or echo 0
     command -q rm; and rm -rf $d
     true'
 
