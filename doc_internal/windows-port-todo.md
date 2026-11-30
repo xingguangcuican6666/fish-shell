@@ -18,8 +18,8 @@
 - [x] `src/fs.rs`：`LockFileEx`/`UnlockFileEx` 替代 `flock`（独立锚点文件 + 进程内簿记，见
       [`windows-port-locking.md`](windows-port-locking.md)）。
 - [x] `src/locale.rs`：`GetLocaleInfoEx` 填小数分隔符、千分位与分组。
-- [ ] `src/history/history.rs`：时间戳格式化（无 strftime/localtime_r）。
-- [ ] `src/path.rs`：目录「远程/网络」判定（锁粒度），Windows 下可先恒 false。
+- [x] `src/history/history.rs`：时间戳格式化（`crate::win32::strftime_local`）。
+- [x] `src/path.rs`：目录「远程/网络」判定（`GetDriveTypeW`/`GetVolumeInformationW`）。
 - [ ] 其余 `std::fs` 调用点排查：凡是用 `PathBuf`/`std::fs` 直接吃 `wstr` 路径的地方，
       都必须先 `fish_sys::path::to_native`（已修 `path.rs` 建目录、`fs.rs` rename/tempfile）。
 - [ ] `set -eU`（擦除）后首次保存：Wine 下偶发 `ReplaceFile` 的 `ERROR_ACCESS_DENIED`
