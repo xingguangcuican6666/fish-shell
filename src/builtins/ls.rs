@@ -296,7 +296,8 @@ pub fn ls(_parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> 
             continue;
         }
         if let Some(long) = arg.strip_prefix(L!("--")) {
-            // `--color=auto` and friends are accepted and ignored.
+            // `--color=auto` and friends are accepted and ignored. `--version` is not: completions
+            // probe for it (`__fish_supports_version ls`) to tell GNU ls apart from other ones.
             let name = long.split('=').next().unwrap_or(long);
             // `&wstr` literals are not patterns (they are not `const` items), so compare directly.
             if name == "all" || name == "almost-all" {
