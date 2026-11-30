@@ -34,6 +34,10 @@
       必须在真机的 conhost / Windows Terminal 里运行 `ping.exe -n 20 127.0.0.1` 时按 Ctrl-C，
       确认作业被中止、fish 继续接受输入。
 - [ ] 交互式作业控制（真正的 `bg`/`fg` 挂起恢复），目前 `bg` 在非交互下按 upstream 报错。
+- [ ] 交互式作业控制的基础件已完成：`JobGroup::native_job()` 持有作业对象，外部进程经
+      `STARTUPINFOEX` 加入、SIGKILL 走 `TerminateJobObject`；剩下的是「挂起/恢复」本身——
+      Windows 没有 SIGTSTP，需要按 Job Object 内的进程集合逐个挂起线程（或改用 Job 的
+      活动进程查询）再恢复，属于 P4 的收尾项。
 
 ## 杂项平台化
 
@@ -72,7 +76,10 @@
 - `ProcStatus` 加 Windows 专用 `raw_exit: Option<u32>`；`from_exit_code` 不再 `assert!(ret < 256)`。
 - `exit_code()` 在 Windows 返回 `u32` 原始码；`normal_exited()` 对原始码恒真；`status_value()` 返回原值。
 - 已验收：`cmd.exe /c "exit 300"` → `$status = 300`，`or`/`and`/`not` 行为正常。
-- 待办：把 `0xC000013A` 展示为「被 SIGINT 杀死」（`jobs` / `$status` 仍显示十进制 3221225786）。
+- [x] 把 `0xC000013A` 映射为「被 SIGINT 杀死」：`ProcStatus::status_value()` 对
+      `NTSTATUS_CONTROL_C_EXIT` 返回 130，`$status` 与 `$pipestatus` 均为 130（2026-12-01）。
+      注：`jobs` 的汇总文字走 `signal_exited()`，Windows 进程一律按正常退出处理，
+      所以不会打印「Job 1 ... INT」那样的行；需要的话可以再补。
 
 ### 路径 / 杂项
 

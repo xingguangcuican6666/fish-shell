@@ -69,7 +69,7 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 | `.bat` / `.cmd` | 经 `cmd.exe /c` 启动 |
 | shebang 文本 | 解析 shebang 后用解释器启动；无 shebang 的可执行文本按现状处理 |
 | 退出状态 | 32 位原始退出码（`ProcStatus` 的 Windows 专用 `raw_exit` 字段），`$status` 保留完整值 |
-| 进程组 | 每个 job 对应一个 Windows **Job Object**，用于整组终止（尚未接入） |
+| 进程组 | 每个 job 对应一个 Windows **Job Object**（`JobGroup::native_job`），子进程以挂起态创建、加入作业后才 `ResumeThread`；SIGKILL 路径调用 `TerminateJobObject` 整组终止 |
 | 作业控制 | `jobs`/`fg`/`disown`/`wait` 已可用；没有 tty 前台的严格语义，交互式 `bg` 暂不支持 |
 | ulimit 等 Unix 专属内建 | `ulimit -n` 走 `_setmaxstdio`；其余降级为 no-op 或固定值 |
 
@@ -124,7 +124,7 @@ Windows 目录结构与 POSIX 完全不同，因此**不重写 fish 的路径语
 | P1 ✅ | 非交互：`fish -c 'echo hi'`、内建、外部命令、管道/重定向、noclobber、退出码 | wine 下运行基本脚本 |
 | P2 ⏳ | 交互：VT 输入、行编辑、补全、高亮、Ctrl-C、`$status` | 需真机（Wine 无法投递控制台事件） |
 | P3 | 分页器、`fish_config` 相关、终端查询协议 | — |
-| P4 ◐ | `jobs`/`fg`/`wait`/`disown`、控制台事件映射已完成；Job Object 与交互式 `bg`/`fg` 未接入 | — |
+| P4 ◐ | `jobs`/`fg`/`wait`/`disown`、控制台事件映射、Job Object 整组终止已完成；交互式 `bg`/`fg`（挂起/恢复）未接入 | — |
 | P5 | 打包（便携 zip/安装包）、PATH 默认值、文档 | — |
 
 剩余细项见 `doc_internal/windows-port-todo.md`。
