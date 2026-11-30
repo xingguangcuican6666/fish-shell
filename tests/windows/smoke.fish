@@ -145,18 +145,17 @@ check 'command substitution' 'abc' '
 check 'command substitution x2' 'a b' '
     echo (printf "a") (printf "b")'
 
-# On Windows, exit codes are 32-bit and must not be clamped to 255 (Windows keeps the
-# low byte in $? but fish reports the full value). Fish variables are case-sensitive even
-# though Windows environment lookups are not, so this must be `SystemRoot`.
+# Like cmd.exe's %ERRORLEVEL%, `$status` keeps the low byte of the 32-bit exit code (the full
+# value stays available internally). Fish variables are case-sensitive even though Windows
+# environment lookups are not, so this must be `SystemRoot`.
 if set -q SystemRoot
-    check 'exit code above 255' '300' '
+    check 'exit code above 255 keeps the low byte' '44' '
         $__fish_exe -c "exit 300"; echo $status'
-    check 'large exit code from a function' '300' '
+    check 'large return from a function keeps the low byte' '44' '
         function g; return 300; end; g; echo $status'
     # A 32-bit exit code above i32::MAX (a program returning -1) used to trip the sanity assert
-    # in ProcStatus::from_exit_code and crash the shell. `$status` keeps the signed spelling the
-    # Windows shell itself reports.
-    check 'negative exit code is not a crash' '-1' '
+    # in ProcStatus::from_exit_code and crash the shell; its low byte is 255.
+    check 'negative exit code is not a crash' '255' '
         $__fish_exe -c "cmd /c exit -1"; echo $status'
 end
 

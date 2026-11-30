@@ -96,7 +96,7 @@ pub struct LockedFile {
     #[cfg(not(windows))]
     _locked_fd: File,
     #[cfg(windows)]
-    _lock: Option<win_lock::Lock>,
+    _lock: Box<win_lock::Lock>,
 }
 
 /// Windows opens `.fish-lock` once per directory and releases the byte-range lock by hand, so that
@@ -104,64 +104,95 @@ pub struct LockedFile {
 /// blocking in `LockFileEx` on would be a use-after-close, so handles live in the process-wide
 /// [`PSEUDO_FD`] table for the lifetime of fish.
 ///
-/// The open handle is cached in the table (instead of being re-opened per call) so that two
-/// `LockFileEx` calls in the same process actually contend: Windows refuses a second, overlapping
-/// lock even from the same process, whereas two separately opened handles would let a second thread
-/// acquire a lock while the first still holds it.
-///
 /// Byte-range locks are not re-entrant, so concurrent locking inside one process also needs a
-/// Rust-level lock. `SHARED_READERS` records shared lockers, which are allowed concurrently.
+/// Rust-level lock, kept per anchor file: threads in one fish share a read lock, and a writer waits
+/// for this process's readers to finish before it even tries the OS call (waiting inside
+/// `LockFileEx` while a thread of the same process holds a conflicting lock could never end).
+///
+/// Every `LockFileEx` is issued with `LOCKFILE_FAIL_IMMEDIATELY` and retried with a deadline. An
+/// unbounded wait would hang fish forever if another fish (or a killed one whose locks were not
+/// released yet) never let go: `LockFileEx` without that flag ignores Ctrl-C, so the shell could
+/// not even be interrupted out of it.
 #[cfg(windows)]
 mod win_lock {
     use std::{
         collections::HashMap,
         sync::{Condvar, Mutex, MutexGuard, PoisonError},
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, UnlockFileEx,
+    use windows_sys::Win32::{
+        Foundation::ERROR_LOCK_VIOLATION,
+        Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+        },
+        System::IO::OVERLAPPED,
     };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
 
     use super::*;
 
     /// One byte, at offset zero. Windows extends a lock beyond EOF, so an empty anchor file works.
     const LOCK_BYTES: u32 = 1;
 
+    /// How long to keep retrying a lock held by another process before giving up. Contention is
+    /// normally momentary (another fish appending a few history items), so waiting a few seconds
+    /// is generous; past that, locking is best-effort and callers fall back to lock-less operation
+    /// instead of hanging the shell.
+    const LOCK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Delay between attempts: short enough that a normal save is not noticeably slower, long
+    /// enough not to spin a core while another process writes.
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// What this process currently holds on one anchor file.
+    #[derive(Default)]
+    struct Entry {
+        /// Number of shared locks held by threads of this process.
+        readers: usize,
+        /// Whether a thread of this process holds the exclusive lock.
+        writer: bool,
+        /// The handle the OS-level byte-range lock was taken on. It stays the same while this
+        /// process holds any lock on the anchor, even if the thread that took it has released its
+        /// `Lock`, because Windows cannot take a second overlapping lock from this process.
+        os_fd: Option<fish_sys::fd::RawFd>,
+    }
+
     #[derive(Default)]
     struct State {
-        /// fd → number of shared lockers.
-        shared_readers: HashMap<i32, usize>,
-        /// Whether someone holds an exclusive lock (or is waiting for one).
-        exclusive: bool,
+        /// Anchor path → what this process currently holds on it.
+        locks: HashMap<WString, Entry>,
     }
 
-    fn lock_shared_low(fd: i32) -> std::io::Result<()> {
-        let handle = fish_sys::handle_for_fd(fd).ok_or(std::io::Error::from(WinError::EBADF))?;
-        let mut overlapped = OVERLAPPED::default();
-        let ok = unsafe { LockFileEx(handle, 0, 0, LOCK_BYTES, 0, &mut overlapped) };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+    fn lock_violation() -> std::io::Error {
+        std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION as i32)
     }
 
-    fn lock_exclusive_low(fd: i32) -> std::io::Result<()> {
+    /// Take the OS-level byte-range lock on `fd`, retrying for a while if another process holds a
+    /// conflicting lock.
+    fn lock_os(fd: i32, exclusive: bool) -> std::io::Result<()> {
         let handle = fish_sys::handle_for_fd(fd).ok_or(std::io::Error::from(WinError::EBADF))?;
-        let mut overlapped = OVERLAPPED::default();
-        let ok = unsafe {
-            LockFileEx(
-                handle,
-                LOCKFILE_EXCLUSIVE_LOCK,
-                0,
-                LOCK_BYTES,
-                0,
-                &mut overlapped,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
+        let mut flags = LOCKFILE_FAIL_IMMEDIATELY;
+        if exclusive {
+            flags |= LOCKFILE_EXCLUSIVE_LOCK;
         }
-        Ok(())
+        let deadline = std::time::Instant::now() + LOCK_DEADLINE;
+        loop {
+            let mut overlapped = OVERLAPPED::default();
+            if unsafe { LockFileEx(handle, flags, 0, LOCK_BYTES, 0, &mut overlapped) } != 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            // Only contention is worth retrying; anything else means the handle is unusable.
+            if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return Err(err);
+            }
+            if std::time::Instant::now() >= deadline {
+                flog!(
+                    synced_file_access,
+                    "Timed out waiting for the file lock; proceeding without it"
+                );
+                return Err(lock_violation());
+            }
+            std::thread::sleep(RETRY_INTERVAL);
+        }
     }
 
     fn unlock_low(fd: i32) -> std::io::Result<()> {
@@ -176,16 +207,13 @@ mod win_lock {
 
     struct Inner {
         state: Mutex<State>,
-        /// Signalled when an exclusive locker releases and waiting readers may retry.
-        reader_cv: Condvar,
-        /// Signalled when the last shared locker releases and a waiting writer may retry.
-        writer_cv: Condvar,
+        /// Signalled whenever a lock of this process on any anchor is released.
+        released: Condvar,
     }
 
     static INNER: std::sync::LazyLock<Inner> = std::sync::LazyLock::new(|| Inner {
         state: Mutex::new(State::default()),
-        reader_cv: Condvar::new(),
-        writer_cv: Condvar::new(),
+        released: Condvar::new(),
     });
 
     fn inner() -> &'static Inner {
@@ -198,22 +226,80 @@ mod win_lock {
 
     /// A held lock on one directory's anchor file; released when dropped.
     pub struct Lock {
-        fd: fish_sys::fd::RawFd,
+        key: WString,
         exclusive: bool,
     }
 
     impl Drop for Lock {
         fn drop(&mut self) {
-            if let Err(e) = unlock(self.fd, self.exclusive) {
-                flog!(synced_file_access, "Failed to release file lock:", e);
+            release(&self.key, self.exclusive);
+        }
+    }
+
+    /// Record that this process now holds a lock on `key`, waiting for this process's conflicting
+    /// locks to go away first. Returns the handle the OS-level lock still has to be taken on, or
+    /// `None` when an existing OS-level lock of this process already covers the request.
+    fn claim(key: &wstr, fd: i32, exclusive: bool) -> Option<i32> {
+        let mut state = lock_state();
+        loop {
+            let entry = state.locks.entry(key.to_owned()).or_default();
+            let blocked = if exclusive {
+                entry.writer || entry.readers > 0
+            } else {
+                entry.writer
+            };
+            if !blocked {
+                if exclusive {
+                    // The wait above guarantees this process holds nothing on `key`, so no
+                    // OS-level lock is in place and `fd` is the handle to take it on.
+                    entry.writer = true;
+                    entry.os_fd = Some(fd);
+                    return Some(fd);
+                }
+                entry.readers += 1;
+                if entry.os_fd.is_none() {
+                    entry.os_fd = Some(fd);
+                    return Some(fd);
+                }
+                return None;
             }
+            state = inner()
+                .released
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Undo [`claim`], releasing the OS-level lock when this process holds nothing on `key` anymore.
+    fn release(key: &wstr, exclusive: bool) {
+        let mut state = lock_state();
+        let Some(entry) = state.locks.get_mut(key) else {
+            return;
+        };
+        if exclusive {
+            entry.writer = false;
+        } else {
+            entry.readers = entry.readers.saturating_sub(1);
+        }
+        let empty = !entry.writer && entry.readers == 0;
+        let os_fd = if empty {
+            state.locks.remove(key).and_then(|entry| entry.os_fd)
+        } else {
+            None
+        };
+        inner().released.notify_all();
+        drop(state);
+        if let Some(os_fd) = os_fd
+            && let Err(e) = unlock_low(os_fd)
+        {
+            flog!(synced_file_access, "Failed to release file lock:", e);
         }
     }
 
     /// Take a lock on the anchor file in `dir_path`, opening the anchor the first time.
     ///
-    /// Locking may block while another process (or thread) holds a conflicting lock. On error the
-    /// caller is expected to fall back to lock-less operation.
+    /// Fails when another process keeps the conflicting lock for too long; the caller is then
+    /// expected to fall back to lock-less operation.
     pub fn lock(dir_path: &wstr, exclusive: bool) -> std::io::Result<Lock> {
         let mut lock_path = dir_path.to_owned();
         if !lock_path.ends_with('/') {
@@ -223,86 +309,19 @@ mod win_lock {
         let fd = open_lock_file(&lock_path)
             .map_err(|err| std::io::Error::from(std::io::Error::from(err)))?;
 
-        // Mark the intent under the mutex, then make the (possibly blocking) OS call outside it.
-        // The bookkeeping is what keeps overlapping requests from the same process from being
-        // handed to `LockFileEx` out of order: each handle has at most one OS-level lock at a time.
-        let take_os_lock = {
-            let mut state = lock_state();
-            if exclusive {
-                while state.exclusive {
-                    state = inner()
-                        .writer_cv
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+        match claim(&lock_path, fd, exclusive) {
+            None => {}
+            Some(os_fd) => {
+                if let Err(e) = lock_os(os_fd, exclusive) {
+                    release(&lock_path, exclusive);
+                    return Err(e);
                 }
-                state.exclusive = true;
-                true
-            } else {
-                while state.exclusive {
-                    state = inner()
-                        .reader_cv
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                let entry = state.shared_readers.entry(fd).or_insert(0);
-                let first = *entry == 0;
-                *entry += 1;
-                // Only the first shared locker takes the OS-level shared lock.
-                first
             }
-        };
-        drop(lock_state());
-
-        let result = if !take_os_lock {
-            Ok(())
-        } else if exclusive {
-            lock_exclusive_low(fd)
-        } else {
-            lock_shared_low(fd)
-        };
-
-        if let Err(e) = result {
-            let mut state = lock_state();
-            if exclusive {
-                state.exclusive = false;
-                inner().reader_cv.notify_all();
-            } else {
-                if let Some(n) = state.shared_readers.get_mut(&fd) {
-                    *n -= 1;
-                    if *n == 0 {
-                        state.shared_readers.remove(&fd);
-                    }
-                }
-                inner().writer_cv.notify_all();
-            }
-            return Err(e);
         }
-        Ok(Lock { fd, exclusive })
-    }
-
-    /// Release a lock previously returned by [`lock`].
-    pub fn unlock(fd: i32, exclusive: bool) -> std::io::Result<()> {
-        let mut state = lock_state();
-        if exclusive {
-            state.exclusive = false;
-            inner().reader_cv.notify_all();
-            drop(state);
-            unlock_low(fd)
-        } else {
-            let last = {
-                let n = state.shared_readers.entry(fd).or_insert(0);
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    state.shared_readers.remove(&fd);
-                    true
-                } else {
-                    false
-                }
-            };
-            inner().writer_cv.notify_all();
-            drop(state);
-            if last { unlock_low(fd) } else { Ok(()) }
-        }
+        Ok(Lock {
+            key: lock_path,
+            exclusive,
+        })
     }
 }
 
@@ -408,7 +427,7 @@ impl LockedFile {
             #[cfg(not(windows))]
             _locked_fd: dir_fd,
             #[cfg(windows)]
-            _lock: Some(lock),
+            _lock: Box::new(lock),
         })
     }
 
@@ -427,9 +446,10 @@ impl LockedFile {
     /// Returns the lock so that it can be kept; the lock is released when the returned value is
     /// dropped.
     #[cfg(windows)]
-    pub fn fsync_close_and_keep_lock(mut self) -> std::io::Result<win_lock::Lock> {
+    pub fn fsync_close_and_keep_lock(self) -> std::io::Result<win_lock::Lock> {
         fsync(&self.data_file)?;
-        Ok(self._lock.take().expect("lock already taken"))
+        // `LockedFile` is not `Clone`, so the boxed lock is simply moved out of `self`.
+        Ok(*self._lock)
     }
 
     /// See the Windows version above.

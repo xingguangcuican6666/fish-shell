@@ -1135,18 +1135,16 @@ impl Child {
     pub fn try_exit_code(&self) -> Option<u32> {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-        // `STILL_ACTIVE` is not exported by windows-sys; its documented value is 259.
-        const STILL_ACTIVE: u32 = 259;
         match unsafe { WaitForSingleObject(self.process, 0) } {
             WAIT_TIMEOUT => return None,
             WAIT_OBJECT_0 => {}
             _ => return None,
         }
+        // The wait says the process object is signalled, so the exit code is final. Do not filter
+        // out `STILL_ACTIVE` (259) here: a child that really exits with 259 would otherwise look
+        // like a zombie that never finishes, and fish would keep it in the job list forever.
         let mut code: u32 = 0;
         if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
-            return None;
-        }
-        if code == STILL_ACTIVE {
             return None;
         }
         Some(code)

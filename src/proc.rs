@@ -395,9 +395,13 @@ impl ProcStatus {
         if self.signal_exited() {
             128 + self.signal_code()
         } else if self.normal_exited() {
-            // NOTE(windows): this saturates. `set -U` itself reports success; the difference
-            // between "exited with 0xC000013A" (Ctrl-C, reported as 130) and "exited with 130"
-            // is not observable in `$status`. Use `$pipestatus`/`jobs` display for the raw code.
+            // STATUS_UNIX_COMPAT: on Windows `$status` is the low byte of the 32-bit exit code,
+            // like `cmd.exe`'s `%ERRORLEVEL%` and like MSYS2 shells wrapping native children.
+            // A full 32-bit value (0xC000013A for Ctrl-C, `-1` from a program returning
+            // TOO_MANY_ERRORS) otherwise leaks into `$status` and breaks every test and
+            // function that compares it against a small number - `contains $status 0 141` in
+            // the stock prompt is one example. The raw value stays available through
+            // `exit_code()`.
             {
                 #[cfg(windows)]
                 {
@@ -405,7 +409,10 @@ impl ProcStatus {
                     if code == NTSTATUS_CONTROL_C_EXIT {
                         return 128 + SIGINT;
                     }
-                    code as i32
+                    // Windows keeps the low byte in `$?` (cmd.exe semantics, and what MSYS2 does
+                    // for its own children). The full 32-bit value is still what `exit_code()`
+                    // hands out; this only shapes `$status`.
+                    code as u8 as i32
                 }
                 #[cfg(not(windows))]
                 {

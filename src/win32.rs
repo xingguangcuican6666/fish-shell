@@ -6,11 +6,13 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Globalization::CP_UTF8;
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
     ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-    GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode,
+    SetConsoleOutputCP,
 };
 
 /// CPU time consumed by a process and all of its children that have exited.
@@ -305,6 +307,9 @@ pub fn volume_is_remote(path: &fish_widestring::wstr) -> Option<bool> {
 pub struct RawConsoleMode {
     input: Option<u32>,
     output: Option<u32>,
+    /// The input and output code pages the console had when fish started.
+    input_cp: Option<u32>,
+    output_cp: Option<u32>,
 }
 
 impl RawConsoleMode {
@@ -314,8 +319,22 @@ impl RawConsoleMode {
         Self {
             input: None,
             output: None,
+            input_cp: None,
+            output_cp: None,
         }
     }
+}
+
+/// The console's input code page.
+fn console_input_cp() -> Option<u32> {
+    let cp = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() };
+    (cp != 0).then_some(cp)
+}
+
+/// The console's output code page.
+fn console_output_cp() -> Option<u32> {
+    let cp = unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() };
+    (cp != 0).then_some(cp)
 }
 
 fn console_mode(handle: HANDLE) -> Option<u32> {
@@ -347,6 +366,8 @@ pub fn snapshot_console_mode() -> RawConsoleMode {
     RawConsoleMode {
         input: console_mode(stdin_handle()),
         output: console_mode(stdout_handle()),
+        input_cp: console_input_cp(),
+        output_cp: console_output_cp(),
     }
 }
 
@@ -368,6 +389,7 @@ pub fn console_modes(snapshot: RawConsoleMode) -> (Option<u32>, Option<u32>) {
 /// `spanning_rows` keeps a line at the very bottom of the buffer visible: reserve one blank row
 /// after the cursor the first time the console gives us spanning output, like a "scrolloff".
 pub fn set_raw_console_mode(spanning_rows: bool) {
+    set_console_utf8();
     let input = stdin_handle();
     if let Some(mode) = console_mode(input) {
         let cooked_off = mode
@@ -432,6 +454,13 @@ pub fn restore_console_mode(snapshot: RawConsoleMode) -> bool {
     if let Some(mode) = snapshot.output {
         ok &= set_console_mode(stdout_handle(), mode);
     }
+    // Put the code pages back too, so a command started later sees the console it expects.
+    if let Some(cp) = snapshot.output_cp {
+        ok &= unsafe { SetConsoleOutputCP(cp) != 0 };
+    }
+    if let Some(cp) = snapshot.input_cp {
+        ok &= unsafe { SetConsoleCP(cp) != 0 };
+    }
     ok
 }
 
@@ -457,6 +486,19 @@ fn reserve_scrolloff_row() {
         return;
     }
     let _ = fish_sys::write_loop(1, b"\n");
+}
+
+/// Put the console's input and output code pages into UTF-8.
+///
+/// fish speaks UTF-8 on its fds, but the console converts bytes to characters (and characters to
+/// bytes for input) with its code page, which is the OEM one by default (437 or 936). A UTF-8
+/// en dash then renders as `鈥?`, and multi-byte output is garbled. Each call fails harmlessly
+/// when the handle is a pipe (a ConPTY child or a redirected fd), which does no transcoding.
+fn set_console_utf8() {
+    unsafe {
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+    }
 }
 
 fn flog_console(what: &str) {
