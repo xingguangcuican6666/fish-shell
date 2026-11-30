@@ -28,7 +28,10 @@ Scripting improvements
 
 - ``argparse --unknown-arguments required`` now correctly consumes values of unknown long options when known option specifications are provided (:issue:`13077`).
 - ``disown`` now expands :ref:`job specifications <syntax-job-control>` like ``%1``, and autoloading it no longer defines or overwrites the ``wait`` function (:issue:`13113`).
-- ``mkdir`` and ``uname`` are now builtins on Windows, where neither exists as an executable. Other systems still use an external command of the same name.
+- ``mkdir``, ``uname``, ``ls`` and ``dir`` are now builtins on Windows, where none exist as an executable (``ls.fish`` would otherwise resolve to a missing command). Other systems still use an external command of the same name.
+- On Windows, the console is now put in fish's raw mode properly: line input, automatic echo, mouse input and quick-edit are turned off while fish edits the command line and restored while a command runs. Previously :kbd:`Tab`, :kbd:`Backspace` and mouse events were handled by the console itself and ended up as literal text in the command line, fighting with fish's redraw.
+- On Windows, a 32-bit exit code above ``INT32_MAX`` (a program returning ``-1``, for example) no longer crashes fish.
+- On Windows, ``fish.exe`` finds ``share/`` next to itself (as in the windows zip) instead of only when it is built in the source tree.
 
 Regression fixes:
 -----------------

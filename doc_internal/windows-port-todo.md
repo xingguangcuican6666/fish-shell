@@ -20,7 +20,32 @@
   - 测试：`tests/checks/mkdir.fish`（用 `builtin mkdir`，非 Windows 自动跳过），
     `tests/windows/smoke.fish` 增加 mkdir/uname 用例；Wine 下 smoke 全部通过。
 
+- **`ls` / `dir` 内建**：`share/functions/ls.fish` 包装 `command ls`，而 Windows 没有 `ls`
+  可执行文件（`dir` 只是 cmd.exe 内建，不在 PATH 上），于是 `ls` 报 `Unknown command`。
+  - `src/builtins/ls.rs`：同样**仅在 Windows 注册**，`ls` 与 `dir` 共用实现；支持
+    `-a/-A`、`-l`、`-h`、`-r`、`-t`、`-S`、`-d`、`-F`、多操作数（带 `name:` 头），
+    长格式的权限位用 Windows 的只读属性近似（`-rw-r--r--` / `drwxr-xr-x`）。
+    `--color=auto` 等 GNU 风格长选项被接受并忽略，`ls.fish` 的探测因此不会失败。
+  - 注意 Windows 控制台默认开启 quick-edit，选中文本会暂停输出——这是控制台行为，不是 fish。
+  - 测试：`tests/windows/smoke.fish` 增加 ls 用例；Wine 下全部通过。
+
 ## 已完成（2026-12-01，晚）
+
+- **真机交互输入修复**：`win32::set_raw_console_mode` 此前只清 `PROCESSED_INPUT` 与
+  `QUICK_EDIT_MODE`，控制台仍开着 `LINE_INPUT`/`ECHO_INPUT`，于是 Tab 被控制台吞掉、
+  退格被控制台字面回显（`abcd` 按退格变成 `abcd` + 一个字节），而且控制台自己的行缓冲
+  与 fish 的重绘互相打架。现在进入 raw 模式时清掉 `LINE_INPUT`、`ECHO_INPUT`、
+  `MOUSE_INPUT`（fish 自己不开鼠标跟踪，任何鼠标上报都只会被当按键插入），
+  `set_cooked_console_input()` 再把 `LINE_INPUT`/`ECHO_INPUT` 打开交还控制台。
+- **Windows 上 0x7F 规范化为退格**：`key::canonicalize_keyed_control_char` 原先在 Windows 上
+  把 0x7F 视为 `DELETE`；控制台（及 ConPTY）发的正是 0x7F，默认绑定 `backspace` 因此匹配不上。
+  现在 Windows 上 0x7F → `BACKSPACE`。
+- **负退出码崩溃**：`ProcStatus::from_exit_code` 的 `ret >= 0` 断言是 POSIX 不变量；
+  Windows 的 32 位退出码可以高于 `INT32_MAX`（程序 `return -1`、`NTSTATUS`），
+  真机上 `fish.exe` 启动时因此 panic（`proc.rs:251`）。Windows 分支改为直接保存原值。
+- **`share/` 定位**：`ConfigPaths` 只认「源码树构建目录」和「带 `etc/fish` 的可重定位树」，
+  windows zip 的布局（`fish.exe` 旁边只有 `share/`）掉进默认路径，导致 `ls.fish` 等函数
+  找不到。新增「可执行文件旁边的 `share/fish` 存在」分支。
 
 - **`crates/fish-sys/src/windows.rs`：Win32 句柄是裸指针**，几乎每个函数都把它转交给
   `unsafe` 的 Win32 调用，clippy 的 `not_unsafe_ptr_arg_deref` 对整模块太吵且不增加安全性

@@ -76,6 +76,37 @@ check 'uname -r is an NT version' '1' '
 check 'uname -m is a machine type' '1' '
     contains -- (uname -m) x86_64 aarch64 i686 arm64; and echo 1; or echo 0'
 
+# Windows ships no ls executable; fish's ls.fish function wraps `command ls`, so the builtin
+# has to answer both spellings (`dir` shares the implementation).
+check 'ls is available' '1' '
+    type -q ls; and echo 1; or echo 0'
+check 'dir is a builtin' '1' '
+    type -q dir; and echo 1; or echo 0'
+check 'ls lists a directory' '2' '
+    set d $__scratch/smoke-ls-(random)
+    mkdir -p $d
+    echo x > $d/a
+    echo y > $d/b
+    ls $d | count
+    command -q rm; and rm -rf $d
+    true'
+check 'ls -a lists dot files' '1 2' '
+    set d $__scratch/smoke-lsa-(random)
+    mkdir -p $d
+    echo x > $d/.hidden
+    echo y > $d/visible
+    echo (ls $d | count) (ls -a $d | count)
+    command -q rm; and rm -rf $d
+    true'
+check 'ls reports a missing path' '1' '
+    ls $__scratch/does-not-exist-(random) 2>/dev/null; echo $status'
+check 'ls -F marks directories' '1' '
+    set d $__scratch/smoke-lsf-(random)
+    mkdir -p $d/sub
+    ls -F $d | string match -qr "^sub/\$"; and echo 1; or echo 0
+    command -q rm; and rm -rf $d
+    true'
+
 # Redirection, reading back through fish paths.
 check 'redirection round trip' 'first second' '
     set d $__scratch/smoke-(random)
@@ -122,6 +153,11 @@ if set -q SystemRoot
         $__fish_exe -c "exit 300"; echo $status'
     check 'large exit code from a function' '300' '
         function g; return 300; end; g; echo $status'
+    # A 32-bit exit code above i32::MAX (a program returning -1) used to trip the sanity assert
+    # in ProcStatus::from_exit_code and crash the shell. `$status` keeps the signed spelling the
+    # Windows shell itself reports.
+    check 'negative exit code is not a crash' '-1' '
+        $__fish_exe -c "cmd /c exit -1"; echo $status'
 end
 
 # External programs: the smoke test must run somewhere that has at least one of these.

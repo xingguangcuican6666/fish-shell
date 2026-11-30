@@ -153,6 +153,21 @@ impl ConfigPaths {
                 man: doc_join("man"),
                 doc: doc_join("html"),
             }
+        } else if exec_path_parent.join("share/fish").exists() {
+            // A relocatable tree next to the executable (the windows zip ships `fish.exe` with
+            // `share/` beside it). The layout has no `etc/fish`, so it is not caught above.
+            flog!(
+                config,
+                "Running from a directory with share/fish next to the executable"
+            );
+            let data = exec_path_parent.join("share");
+            Self {
+                sysconf: exec_path_parent.join("etc/fish"),
+                bin: Some(exec_path_parent.to_owned()),
+                data: Some(data.clone()),
+                man: Some(data.join("man")),
+                doc: Some(exec_path_parent.join("share/doc/fish")),
+            }
         } else {
             flog!(
                 config,

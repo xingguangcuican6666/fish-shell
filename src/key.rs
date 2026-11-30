@@ -193,7 +193,11 @@ pub(crate) fn canonicalize_keyed_control_char(c: char) -> char {
     if c == ' ' {
         return SPACE;
     }
-    // Windows has no termios; the console delivers the erase key as 0x7f (handled below).
+    // Windows has no termios; the console delivers the erase key as 0x7f.
+    #[cfg(windows)]
+    if c == char::from(127) {
+        return BACKSPACE;
+    }
     #[cfg(not(windows))]
     if let Some(tm) = get_terminal_mode_on_startup() {
         if c == char::from(tm.c_cc[SpecialCharacterIndices::VERASE as usize]) {

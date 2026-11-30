@@ -247,22 +247,25 @@ impl ProcStatus {
     }
 
     /// Construct directly from an exit code.
+    ///
+    /// On Windows an exit code is a full 32-bit value, so a "negative" `ret` is a legitimate exit
+    /// code above `i32::MAX` (`0xFFFFFFFF` from a program returning -1, or an `NTSTATUS` such as
+    /// `STATUS_STACK_OVERFLOW`), not a failed waitpid() call. It is kept verbatim; the upstream
+    /// assert only describes the POSIX invariant that a status fits a byte.
     pub fn from_exit_code(ret: i32) -> ProcStatus {
-        assert!(
-            ret >= 0,
-            "trying to create proc_status_t from failed waitid()/waitpid() call \
-            or invalid builtin exit code!"
-        );
-
         #[cfg(windows)]
         {
-            // Windows exit codes are 32-bit and have no signal encoding, so keep the raw value.
-            // Everything with an exit code counts as a normal exit there (see `normal_exited`).
             ProcStatus::new_raw_exit(ret as u32)
         }
 
         #[cfg(not(windows))]
         {
+            assert!(
+                ret >= 0,
+                "trying to create proc_status_t from failed waitid()/waitpid() call \
+                or invalid builtin exit code!"
+            );
+
             const {
                 let _zerocode = ProcStatus::w_exitcode(0, 0);
                 assert!(

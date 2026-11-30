@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
-    ENABLE_EXTENDED_FLAGS, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE,
+    ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
+    ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_QUICK_EDIT_MODE,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
     GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
 };
@@ -357,12 +358,24 @@ pub fn console_modes(snapshot: RawConsoleMode) -> (Option<u32>, Option<u32>) {
 /// Make the console usable by fish's line editor: VT input sequences, VT output processing, no
 /// quick-edit, no `PROCESSED_INPUT` (so ^C arrives as a byte, not as a console event).
 ///
+/// `ENABLE_LINE_INPUT`/`ENABLE_ECHO_INPUT` must go too: with them set the console does its own
+/// line editing and echoes everything itself. Keys like Tab and Backspace then never reach fish
+/// (the console turns Tab into a space-terminated line and eats Backspace), and the raw echo
+/// fights the reader's redraw. `ENABLE_MOUSE_INPUT`/`ENABLE_WINDOW_INPUT` go as well so mouse
+/// moves and clicks are not reported as input at all; fish does not enable mouse tracking itself,
+/// so any mouse report showing up is a key event the decoder would print into the buffer.
+///
 /// `spanning_rows` keeps a line at the very bottom of the buffer visible: reserve one blank row
 /// after the cursor the first time the console gives us spanning output, like a "scrolloff".
 pub fn set_raw_console_mode(spanning_rows: bool) {
     let input = stdin_handle();
     if let Some(mode) = console_mode(input) {
-        let cooked_off = mode & !(ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE);
+        let cooked_off = mode
+            & !(ENABLE_PROCESSED_INPUT
+                | ENABLE_QUICK_EDIT_MODE
+                | ENABLE_LINE_INPUT
+                | ENABLE_ECHO_INPUT
+                | ENABLE_MOUSE_INPUT);
         // Prefer VT input: the console then encodes keys into the escape sequences fish's decoder
         // already understands. Older consoles reject the flag, so retry without it; fish then
         // encodes `INPUT_RECORD`s itself (see `fish_sys::console_input`).
@@ -396,7 +409,11 @@ pub fn set_raw_console_mode(spanning_rows: bool) {
 pub fn set_cooked_console_input() {
     let input = stdin_handle();
     if let Some(mode) = console_mode(input) {
-        let mode = (mode | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS)
+        let mode = (mode
+            | ENABLE_PROCESSED_INPUT
+            | ENABLE_EXTENDED_FLAGS
+            | ENABLE_LINE_INPUT
+            | ENABLE_ECHO_INPUT)
             & !ENABLE_VIRTUAL_TERMINAL_INPUT;
         if !set_console_mode(input, mode) {
             flog_console("SetConsoleMode(input, cooked)");

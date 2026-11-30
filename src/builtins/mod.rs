@@ -29,6 +29,8 @@ pub mod functions;
 pub mod r#gettext;
 pub mod history;
 pub mod jobs;
+#[cfg(windows)]
+pub mod ls;
 pub mod math;
 #[cfg(windows)]
 pub mod mkdir;

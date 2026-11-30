@@ -201,6 +201,11 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
         name: L!("count"),
         func: count::count,
     },
+    #[cfg(windows)]
+    BuiltinData {
+        name: L!("dir"),
+        func: ls::ls,
+    },
     BuiltinData {
         name: L!("disown"),
         func: disown::disown,
@@ -272,6 +277,11 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
     BuiltinData {
         name: L!("jobs"),
         func: jobs::jobs,
+    },
+    #[cfg(windows)]
+    BuiltinData {
+        name: L!("ls"),
+        func: ls::ls,
     },
     BuiltinData {
         name: L!("math"),
@@ -512,6 +522,8 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "contains" => wgettext!("Search for a specified string in a list"),
         _ if name == "continue" => wgettext!("Skip over remaining innermost loop"),
         _ if name == "count" => wgettext!("Count the number of arguments"),
+        #[cfg(windows)]
+        _ if name == "dir" => wgettext!("List directory contents"),
         _ if name == "disown" => wgettext!("Remove job from job list"),
         _ if name == "echo" => wgettext!("Print arguments"),
         _ if name == "else" => wgettext!("Evaluate block if condition is false"),
@@ -529,6 +541,8 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "history" => wgettext!("History of commands executed by user"),
         _ if name == "if" => wgettext!("Evaluate block if condition is true"),
         _ if name == "jobs" => wgettext!("Print currently running jobs"),
+        #[cfg(windows)]
+        _ if name == "ls" => wgettext!("List directory contents"),
         _ if name == "math" => wgettext!("Evaluate math expressions"),
         #[cfg(windows)]
         _ if name == "mkdir" => wgettext!("Create directories"),
