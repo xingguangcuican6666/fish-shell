@@ -51,6 +51,10 @@ pub const STDIN_FILENO: RawFd = 0;
 pub const STDOUT_FILENO: RawFd = 1;
 #[cfg(windows)]
 pub const STDERR_FILENO: RawFd = 2;
+/// Windows has no `SIGINT` constant; this is the conventional number fish records when the
+/// reader is interrupted (Ctrl-C), matching the POSIX value.
+#[cfg(windows)]
+pub const SIGINT: i32 = 2;
 #[cfg(windows)]
 pub const STDIN_FD: RawFd = STDIN_FILENO;
 #[cfg(windows)]

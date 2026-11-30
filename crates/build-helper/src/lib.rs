@@ -49,14 +49,31 @@ fn cargo_target_dir() -> Cow<'static, Path> {
         .unwrap_or(Cow::Owned(workspace_root().join("target")))
 }
 
+/// Like [`cargo_target_dir`], but this is the directory the *current build script* is writing
+/// into (cargo sets `OUT_DIR`).
+///
+/// `rsconf` bakes `FISH_RESOLVED_BUILD_DIR` into the environment as the canonicalized cargo
+/// target directory, which on Windows comes back with a `\\?\` verbatim prefix. `rust-embed`
+/// cannot open such a path, so anything a build script hands to a proc macro must go through
+/// here instead.
+fn build_target_dir() -> Cow<'static, Path> {
+    option_env!("OUT_DIR")
+        .and_then(|out_dir| {
+            // <target dir>/<profile>/build/<crate>-<hash>/out
+            Path::new(out_dir).ancestors().nth(3).map(Path::to_path_buf)
+        })
+        .map(Cow::Owned)
+        .unwrap_or_else(cargo_target_dir)
+}
+
 pub fn fish_build_dir() -> Cow<'static, Path> {
     option_env!("FISH_CMAKE_BINARY_DIR")
         .map(|d| Cow::Borrowed(Path::new(d)))
-        .unwrap_or(cargo_target_dir())
+        .unwrap_or_else(cargo_target_dir)
 }
 
 pub fn fish_doc_dir() -> Cow<'static, Path> {
-    cargo_target_dir().join("fish-docs").into()
+    build_target_dir().join("fish-docs").into()
 }
 
 fn l10n_dir() -> Cow<'static, Path> {

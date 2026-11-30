@@ -125,6 +125,8 @@ use fish_common::{
     EscapeFlags, EscapeStringStyle, STDIN_FD, STDOUT_FD, ScopeGuard, escape, escape_string,
     escape_string_with_quote, get_obfuscation_read_char, help_section, write_loop,
 };
+#[cfg(windows)]
+use fish_common::{SIGINT, STDIN_FILENO, STDOUT_FILENO};
 #[cfg(unix)]
 use fish_common::{STDERR_FD, exit_without_destructors};
 use fish_fallback::{fish_wcwidth, lowercase};
@@ -137,8 +139,9 @@ use fish_wcstringutil::{
 };
 use fish_widestring::{ELLIPSIS_CHAR, UTF8_BOM_WCHAR, bytes2wcstring};
 #[cfg(unix)]
-use libc::{_POSIX_VDISABLE, VMIN, VQUIT, VSUSP, VTIME, c_char};
-use libc::{SIGINT, STDIN_FILENO, STDOUT_FILENO};
+use libc::{
+    _POSIX_VDISABLE, SIGINT, STDIN_FILENO, STDOUT_FILENO, VMIN, VQUIT, VSUSP, VTIME, c_char,
+};
 #[cfg(unix)]
 use nix::errno::Errno;
 #[cfg(unix)]

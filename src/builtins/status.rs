@@ -314,8 +314,11 @@ impl RustEmbed for EmptyEmbed {
     }
 }
 
+// The man pages are built by `fish-build-man-pages` into `$FISH_RESOLVED_BUILD_DIR/fish-docs`.
+// On Windows that variable carries a `\\?\` verbatim prefix, which rust-embed cannot open, so
+// man pages are not embedded there: `man <cmd>` falls back to the installed documentation.
 cfg_if!(
-    if #[cfg(feature = "embed-manpages")] {
+    if #[cfg(all(feature = "embed-manpages", not(windows)))] {
         #[derive(RustEmbed)]
         #[folder = "$FISH_RESOLVED_BUILD_DIR/fish-docs/man/man1"]
         #[prefix = "man/man1/"]
@@ -595,7 +598,7 @@ pub fn status(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
                     streams.out.appendln(&profile);
                     streams.out.append(L!("Features: "));
                     let features: &[&str] = &[
-                        #[cfg(feature = "embed-manpages")]
+                        #[cfg(all(feature = "embed-manpages", not(windows)))]
                         "embed-manpages",
                         #[cfg(feature = "localize-messages")]
                         "localize-messages",

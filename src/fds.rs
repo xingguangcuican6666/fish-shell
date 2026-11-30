@@ -369,7 +369,7 @@ impl IntoRawFd for BorrowedFdFile {
 impl BorrowedFdFile {
     /// Return a BorrowedFdFile from stdin.
     pub fn stdin() -> Self {
-        unsafe { Self::from_raw_fd(libc::STDIN_FILENO) }
+        unsafe { Self::from_raw_fd(fish_common::STDIN_FILENO) }
     }
 }
 

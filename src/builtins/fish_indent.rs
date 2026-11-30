@@ -935,7 +935,7 @@ fn throwing_main() -> i32 {
     // TODO: Duplicated with fish_key_reader
     use crate::fds::BorrowedFdFile;
     use crate::io::{FdOutputStream, IoChain, OutputStream::Fd};
-    use libc::{STDERR_FILENO, STDOUT_FILENO};
+    use fish_common::{STDERR_FILENO, STDOUT_FILENO};
 
     topic_monitor::init();
     threads::init();

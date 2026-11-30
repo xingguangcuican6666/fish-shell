@@ -3,7 +3,7 @@ use crate::builtins::Error;
 use crate::parser::{Block, BlockType};
 use crate::reader::reader_read;
 use crate::{err_fmt, err_str};
-use libc::STDIN_FILENO;
+use fish_common::STDIN_FILENO;
 
 /// Implementation of the builtin breakpoint command, used to launch the interactive debugger.
 pub fn breakpoint(

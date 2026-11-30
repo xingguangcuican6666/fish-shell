@@ -179,9 +179,9 @@ mod test_expressions {
                     fd => isatty(fd),
                 }
             } else if bint == 1 {
-                !streams.out_is_redirected && isatty(libc::STDOUT_FILENO)
+                !streams.out_is_redirected && isatty(fish_common::STDOUT_FILENO)
             } else if bint == 2 {
-                !streams.err_is_redirected && isatty(libc::STDERR_FILENO)
+                !streams.err_is_redirected && isatty(fish_common::STDERR_FILENO)
             } else {
                 isatty(bint)
             }
