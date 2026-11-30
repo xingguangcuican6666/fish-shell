@@ -38,6 +38,11 @@ fish-util = { path = "crates/util" }
 fish-wcstringutil = { path = "crates/wcstringutil" }
 fish-wgetopt = { path = "crates/wgetopt" }
 fish-widecharwidth = { path = "crates/widecharwidth" }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_System_Threading",
+] }
 fish-widestring = { path = "crates/widestring" }
 fluent = { git = "https://github.com/projectfluent/fluent-rs", rev = "0f87afbbc3fe7d20c61a3fc75cb5d0e123aefdda" }
 # https://codeberg.org/danielrainer/fluent-ftl-tools
@@ -154,6 +159,7 @@ xterm-color.workspace = true
 portable-atomic.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 rust-embed = { workspace = true, features = [
   "deterministic-timestamps",
   "debug-embed",

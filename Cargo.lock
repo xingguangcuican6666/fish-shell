@@ -367,6 +367,7 @@ dependencies = [
  "serial_test",
  "strum_macros",
  "unix_path",
+ "windows-sys 0.61.2",
  "xterm-color",
 ]
 

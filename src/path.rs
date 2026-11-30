@@ -704,7 +704,12 @@ fn make_base_directory(xdg_var: &wstr, non_xdg_homepath: &wstr) -> BaseDirectory
         CreatedDir,
     }
     let result = {
+        // Must translate to a native path first: `std::fs` does not understand fish's virtual
+        // POSIX root, so a raw "/c/..." would be resolved relative to the current drive root.
+        #[cfg(unix)]
         let path = PathBuf::from(wcs2osstring(&path));
+        #[cfg(windows)]
+        let path = PathBuf::from(wcs2osstring(&fish_sys::path::to_native(&path)));
         use std::io::ErrorKind::{AlreadyExists, NotFound};
         let mut recursive = false;
         loop {
@@ -853,7 +858,7 @@ static CACHE_DIRECTORY: LazyLock<BaseDirectory> =
 static CONFIG_DIRECTORY: LazyLock<BaseDirectory> = LazyLock::new(|| {
     let config_dir = make_base_directory(L!("XDG_CONFIG_HOME"), L!("/.config/fish"));
     if config_dir.created {
-        let mut path = PathBuf::from(wcs2osstring(&config_dir.path));
+        let mut path = PathBuf::from(wcs2osstring(&fish_sys::path::to_native(&config_dir.path)));
         for basename in ["completions", "conf.d", "functions"] {
             path.push(basename);
             _ = create_dir(&path, 0o700, false);

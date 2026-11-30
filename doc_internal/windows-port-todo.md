@@ -14,12 +14,23 @@
 
 ## 杂项平台化
 
-- [ ] `src/timer.rs`：用 `GetProcessTimes()` 填 CPU 时间（`HAVE_PROC_STAT` 目前为 false，`jobs` 无 CPU 列）。
-- [ ] `src/fs.rs`：`LockFileEx`/`UnlockFileEx` 替代 `fcntl` 锁（历史文件并发，目录句柄加锁）。
-      fish 用对目录 fd 的 `flock` 串行化历史写入；Windows 需改用独立锁文件 + `LockFileEx`（`fs.rs` 目前为空实现）。
-- [ ] `src/locale.rs`：`GetLocaleInfoEx(LOCALE_SDECIMAL)` 填小数分隔符。
+- [x] `src/timer.rs`：用 `GetProcessTimes()` 填 CPU 时间（见 `src/win32.rs`）。Wine 下该 API 恒返回 0，需真机确认。
+- [x] `src/fs.rs`：`LockFileEx`/`UnlockFileEx` 替代 `flock`（独立锚点文件 + 进程内簿记，见
+      [`windows-port-locking.md`](windows-port-locking.md)）。
+- [x] `src/locale.rs`：`GetLocaleInfoEx` 填小数分隔符、千分位与分组。
 - [ ] `src/history/history.rs`：时间戳格式化（无 strftime/localtime_r）。
 - [ ] `src/path.rs`：目录「远程/网络」判定（锁粒度），Windows 下可先恒 false。
+- [ ] 其余 `std::fs` 调用点排查：凡是用 `PathBuf`/`std::fs` 直接吃 `wstr` 路径的地方，
+      都必须先 `fish_sys::path::to_native`（已修 `path.rs` 建目录、`fs.rs` rename/tempfile）。
+- [ ] `set -eU`（擦除）后首次保存：Wine 下偶发 `ReplaceFile` 的 `ERROR_ACCESS_DENIED`
+      （`fixme:NtSetInformationFile unsupported flags: 0x3`），真机需复核。
+
+## 已完成（2026-11-30 晚）
+
+- **通用变量持久化打通**：`src/path.rs` 建目录、`fs.rs` 的 `rename`/`create_temporary_file`
+  统一先 `to_native`；`win_lock` 用 `Option<Lock>` 保证 Drop 释放。Wine 下跨进程
+  `set -U` 写入/读取已验证。
+- 平台杂项：`src/win32.rs`（`process_cpu_times`、`locale_string`）、timer、locale、LockFileEx。
 
 ## 已完成（2026-11-30）
 

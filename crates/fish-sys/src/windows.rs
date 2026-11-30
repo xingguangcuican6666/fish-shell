@@ -19,16 +19,17 @@ use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_EXISTS,
         ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_NOT_CONNECTED,
-        GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-        OPEN_EXISTING,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, OPEN_ALWAYS, OPEN_EXISTING,
     },
     System::Console::{
         GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     },
+    System::IO::OVERLAPPED,
 };
 
 /// The error type used by this crate on Windows. It mimics the handful of POSIX conditions fish
@@ -53,6 +54,8 @@ pub enum Error {
     EACCES,
     /// Creating a file that already exists (`O_CREAT | O_EXCL`, `noclobber`).
     EEXIST,
+    /// A pseudo-fd that is not (or no longer) in the fd table.
+    EBADF,
     /// Any other failure.
     Other,
 }
@@ -180,6 +183,7 @@ impl std::fmt::Display for Error {
             Error::ENOENT => "No such file or directory",
             Error::EACCES => "Permission denied",
             Error::EEXIST => "File exists",
+            Error::EBADF => "Bad file descriptor",
             Error::Other => "Other error",
         };
         f.write_str(msg)
@@ -199,6 +203,7 @@ impl From<Error> for std::io::Error {
             Error::ENOENT => std::io::ErrorKind::NotFound,
             Error::EACCES => std::io::ErrorKind::PermissionDenied,
             Error::EEXIST => std::io::ErrorKind::AlreadyExists,
+            Error::EBADF => std::io::ErrorKind::NotConnected,
             Error::Other => std::io::ErrorKind::Other,
         };
         std::io::Error::new(kind, err)
@@ -453,6 +458,68 @@ pub fn open_dir(path: &wstr) -> Result<i32> {
         return Err(Error::last_os_error());
     }
     alloc_fd(handle, true)
+}
+
+/// Open (creating if needed) a file to use as a lock anchor.
+///
+/// Windows locks are byte-range locks on an open handle. Unlike POSIX, they cannot be taken on a
+/// directory handle, so fish's "flock the directory" scheme needs a dedicated lock file next to the
+/// data file instead; the fd returned here is the one to pass to [`lock_fd`].
+pub fn open_lock_file(path: &wstr) -> Result<i32> {
+    let native = fish_widestring::wcs2zstring(&path::to_native(path));
+    let handle = unsafe {
+        CreateFileW(
+            native.as_wide_ptr(),
+            // LockFileEx() needs a handle with read or write data access, not just attributes.
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    alloc_fd(handle, true)
+}
+
+/// Take a whole-file `LockFileEx` lock on `fd`, blocking until it is available.
+///
+/// `exclusive` maps to `LOCKFILE_EXCLUSIVE_LOCK`. The lock is released when the handle is closed
+/// (i.e. when the pseudo-fd is dropped), so no explicit unlock is needed for the lifetime of fish;
+/// [`unlock_fd`] exists for callers that want to release earlier.
+pub fn lock_fd(fd: i32, exclusive: bool) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+
+    let handle = handle_for_fd(fd).ok_or(Error::EBADF)?;
+    let flags = if exclusive {
+        LOCKFILE_EXCLUSIVE_LOCK
+    } else {
+        0
+    };
+    let mut overlapped = OVERLAPPED::default();
+    // Lock just the first byte. Windows allows locking a range beyond EOF, so an empty lock file
+    // works; locking the whole file would be size-dependent and would also conflict with the
+    // lock-file's own (empty) contents in confusing ways.
+    let ok = unsafe { LockFileEx(handle, flags, 0, 1, 0, &mut overlapped) };
+    if ok == 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Release a lock taken with [`lock_fd`].
+pub fn unlock_fd(fd: i32) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    let handle = handle_for_fd(fd).ok_or(Error::EBADF)?;
+    let mut overlapped = OVERLAPPED::default();
+    let ok = unsafe { UnlockFileEx(handle, 0, 1, 0, &mut overlapped) };
+    if ok == 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Return the (volume serial, file index) identity of a handle, which plays the role of

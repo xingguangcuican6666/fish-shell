@@ -78,6 +78,8 @@ pub mod tty_handoff;
 pub mod universal_notifier;
 pub mod wait_handle;
 pub mod wildcard;
+#[cfg(windows)]
+pub mod win32;
 
 #[cfg(feature = "gettext-extract")]
 pub extern crate fish_gettext_extraction;

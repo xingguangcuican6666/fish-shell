@@ -172,9 +172,41 @@ unsafe fn read_locale() -> Option<Locale> {
 
 #[cfg(windows)]
 unsafe fn read_locale() -> Option<Locale> {
-    // TODO(windows-port): query the user's locale via GetLocaleInfoEx() and parse the decimal
-    // separator and grouping. For now use the C locale, which printf() expects anyway.
-    None
+    use windows_sys::Win32::Globalization::{
+        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_STHOUSAND,
+    };
+
+    // Windows reports the numeric locale through GetLocaleInfoEx(); there is no localeconv().
+    let decimal_point = crate::win32::locale_string(LOCALE_SDECIMAL)
+        .and_then(|s| s.chars().next())
+        .unwrap_or('.');
+
+    // Windows spells grouping in the same "3;0" / "3;2;-1" notation as POSIX's localeconv, except
+    // that groups are separated by ';' rather than bytes.
+    let grouping_spec = crate::win32::locale_string(LOCALE_SGROUPING).unwrap_or_default();
+    let mut grouping = [0u8; 4];
+    let mut group_repeat = false;
+    for (idx, part) in grouping_spec.split(';').take(4).enumerate() {
+        match part.trim().parse::<i32>() {
+            // A 0 means the last group repeats.
+            Ok(0) => group_repeat = true,
+            Ok(n) if n > 0 => grouping[idx] = n.min(255) as u8,
+            // -1 (or anything unparsable) means "stop here".
+            _ => break,
+        }
+    }
+    // A thousands separator without any grouping size must not be applied.
+    let thousands_sep = if grouping[0] == 0 {
+        None
+    } else {
+        crate::win32::locale_string(LOCALE_STHOUSAND).and_then(|s| s.chars().next())
+    };
+    Some(Locale {
+        decimal_point,
+        thousands_sep,
+        grouping,
+        group_repeat,
+    })
 }
 
 // Current numeric locale.

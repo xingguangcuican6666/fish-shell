@@ -36,11 +36,11 @@ struct TimerSnapshot {
     cpu_fish: Usage,
     #[cfg(unix)]
     cpu_children: Usage,
-    /// TODO(windows-port): fill these from `GetProcessTimes()` (needs a windows-sys dependency).
+    /// Windows has no `RUSAGE_CHILDREN`, so child CPU time is always zero there.
     #[cfg(windows)]
-    cpu_fish: std::time::Duration,
+    cpu_fish: crate::win32::CpuTimes,
     #[cfg(windows)]
-    cpu_children: std::time::Duration,
+    cpu_children: crate::win32::CpuTimes,
 }
 
 /// Create a `TimerSnapshot` and return a `PrintElapsedOnDrop` object that will print upon
@@ -66,10 +66,9 @@ impl TimerSnapshot {
         }
         #[cfg(windows)]
         {
-            // TODO(windows-port): report zero CPU times until GetProcessTimes() is wired up.
             TimerSnapshot {
-                cpu_fish: std::time::Duration::ZERO,
-                cpu_children: std::time::Duration::ZERO,
+                cpu_fish: crate::win32::process_cpu_times(None).unwrap_or_default(),
+                cpu_children: crate::win32::CpuTimes::default(),
                 wall_time: Instant::now(),
             }
         }
@@ -94,16 +93,16 @@ impl TimerSnapshot {
             from(t2.cpu_children.user_time()) - from(t1.cpu_children.user_time()),
         );
         #[cfg(windows)]
-        let (mut fish_sys, mut fish_usr, mut child_sys, mut child_usr) = {
-            // TODO(windows-port): distinguish system from user time via GetProcessTimes().
-            let _ = (&t1.cpu_fish, &t2.cpu_fish, &t1.cpu_children, &t2.cpu_children);
-            (
-                Duration::ZERO,
-                Duration::ZERO,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
-        };
+        let (mut fish_sys, mut fish_usr, mut child_sys, mut child_usr) = (
+            t2.cpu_fish
+                .system
+                .saturating_sub(t1.cpu_fish.system),
+            t2.cpu_fish.user.saturating_sub(t1.cpu_fish.user),
+            t2.cpu_children
+                .system
+                .saturating_sub(t1.cpu_children.system),
+            t2.cpu_children.user.saturating_sub(t1.cpu_children.user),
+        );
 
         // The result from getrusage is not necessarily realtime, it may be cached from a few
         // microseconds ago. In the event that execution completes extremely quickly or there is
