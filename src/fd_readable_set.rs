@@ -295,19 +295,14 @@ impl FdReadableSet {
             Timeout::Forever => None,
             Timeout::Duration(d) => Some(d),
         };
-        // First, block on whichever fd is registered first. Windows console events (Ctrl-C) are
-        // delivered on a separate thread and only reach the topic monitor when the main thread
-        // dispatches them, so wait in slices and give the handler a chance to run.
+        // Wait in slices and give the console control handler a chance to run. The console input
+        // handle is only signalled by pending input records, so it cannot be the single thing we
+        // block on: a background result on another fd (the iothread signaller) must wake us up too,
+        // which is what keeps autosuggestions and highlighting from being starved while idle.
         let first = self.fds[0];
         let mut remaining = deadline.map(|d| d.as_millis());
         let first_ready = loop {
-            let slice = match remaining {
-                None => u32::MAX,
-                Some(ms) => ms.min(50).min(u32::MAX as u128 - 1) as u32,
-            };
-            let start = std::time::Instant::now();
-            let readable = fish_sys::wait_readable(first, slice).unwrap_or(false);
-            if readable {
+            if self.fds.iter().any(|&fd| Self::probe(fd)) {
                 // The console handle is signalled by *pending input records*, and a Ctrl-C that
                 // the console turned into a control event can be waiting right next to them. Look
                 // for it before reporting readiness; otherwise the caller reads a key and the
@@ -320,6 +315,15 @@ impl FdReadableSet {
                 // Cancelled: report "nothing readable" and let the caller check its checker.
                 break false;
             }
+            let slice = match remaining {
+                None => u32::MAX,
+                Some(ms) => ms.min(50).min(u32::MAX as u128 - 1) as u32,
+            };
+            let start = std::time::Instant::now();
+            // Wait on the first fd for the whole slice, then probe the rest: a console handle polls
+            // its input queue every few milliseconds internally, so this costs almost nothing while
+            // idle, and a background result on another fd is still picked up within one slice.
+            let _ = fish_sys::wait_readable(first, slice);
             match &mut remaining {
                 None => {}
                 Some(ms) => {

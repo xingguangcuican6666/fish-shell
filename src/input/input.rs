@@ -733,6 +733,31 @@ pub trait InputEventQueuer {
         self.get_input_data().function_status
     }
 
+    /// Wait until one more input byte can be read, or `timeout` passes.
+    ///
+    /// A byte may already be in fish's own queue: the console input thread hands it out one byte
+    /// at a time, so a sequence arriving as a batch of records has its tail in the queue while the
+    /// fd itself has nothing left to report.
+    fn wait_for_sequence_byte(&mut self, timeout: Duration) -> bool {
+        if self.has_queued_input_byte() {
+            return true;
+        }
+        if check_fd_readable(unsafe { BorrowedFd::borrow_raw(self.get_in_fd()) }, timeout) {
+            return true;
+        }
+        self.has_queued_input_byte()
+    }
+
+    /// Whether a byte is already waiting in fish's own input buffer.
+    fn has_queued_input_byte(&self) -> bool {
+        #[cfg(windows)]
+        {
+            fish_sys::console_input::pending_len() > 0
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     fn read_sequence_byte(&mut self, buffer: &mut Vec<u8>) -> Option<u8> {
         let fd = self.get_in_fd();
         let strict = feature_test(FeatureFlag::OmitTermWorkarounds);
@@ -743,30 +768,58 @@ pub trait InputEventQueuer {
                 Duration::from_millis(ms)
             }
         };
-        if !check_fd_readable(
-            unsafe { BorrowedFd::borrow_raw(fd) },
-            if self.paste_is_buffering() || self.is_blocked_querying() {
-                historical_millis(300)
-            } else if buffer == b"\x1b" {
-                Duration::from_millis(1) // distinguish legacy escape
+        if buffer == b"\x1b" {
+            // Distinguish a lone Esc from the start of an escape sequence. A terminal writes one
+            // sequence atomically, so anything not already there is a real Esc key; the Windows
+            // console instead reports each key of a sequence as its own record, so give it the
+            // same grace period the rest of the sequence gets.
+            let grace = if cfg!(windows) {
+                Duration::from_millis(30)
             } else {
-                historical_millis(30)
-            },
-        ) {
-            flog!(
-                reader,
-                format!("Incomplete escape sequence: {}", DisplayBytes(buffer))
-            );
-            if buffer != b"\x1b" && strict {
+                Duration::from_millis(1)
+            };
+            if !self.wait_for_sequence_byte(grace) {
                 flog!(
-                    error,
-                    format!(
-                        "Incomplete escape sequence seen (logging because omit-term-workarounds is on): {}",
-                        DisplayBytes(buffer)
-                    )
+                    reader,
+                    format!("Incomplete escape sequence: {}", DisplayBytes(buffer))
                 );
+                return None;
             }
-            return None;
+        } else {
+            // A console turns keys like the arrows into escape sequences, and fish may receive
+            // them as several records, with up to one ReadConsoleInputW round trip between two
+            // bytes of one sequence. When the console VT flag is unavailable the bytes are
+            // encoded from those records, so give a partial known prefix of a sequence the same
+            // patience as a whole sequence; a legacy ESC followed by an ordinary key still
+            // decodes as an escape because the key arrives immediately.
+            let console_prefix = cfg!(windows)
+                && matches!(
+                    buffer.as_slice(),
+                    b"\x1b[" | b"\x1bO" | b"\x1b[?" | b"\x1b[<" | b"\x1b[=" | b"\x1b[>"
+                );
+            let wait = if self.paste_is_buffering() || self.is_blocked_querying() {
+                historical_millis(300)
+            } else if console_prefix {
+                historical_millis(30)
+            } else {
+                Duration::from_millis(1)
+            };
+            if !self.wait_for_sequence_byte(wait) {
+                flog!(
+                    reader,
+                    format!("Incomplete escape sequence: {}", DisplayBytes(buffer))
+                );
+                if buffer != b"\x1b" && strict {
+                    flog!(
+                        error,
+                        format!(
+                            "Incomplete escape sequence seen (logging because omit-term-workarounds is on): {}",
+                            DisplayBytes(buffer)
+                        )
+                    );
+                }
+                return None;
+            }
         }
         #[cfg(windows)]
         {
@@ -911,7 +964,10 @@ pub(super) fn next_input_event(
         if fdset.test(in_fd) {
             // Drain every pending console record into the byte queue in one go.
             match fish_sys::console_input::pump(in_fd) {
-                Pump::Bytes | Pump::Nothing => continue,
+                Pump::Bytes => continue,
+                // The handle is always readable even when nothing came out of it; fall through so
+                // a background result on the ioport is not starved behind the console input.
+                Pump::Nothing => {}
                 Pump::Closed => return InputEventTrigger::Eof,
                 Pump::NotConsole => {
                     return readb(in_fd).map_or(InputEventTrigger::Eof, InputEventTrigger::Byte);
