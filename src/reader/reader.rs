@@ -2310,6 +2310,15 @@ impl ReaderData {
         let (elt, el) = self.active_edit_line();
         let (token_range, _) = get_token_extent(el.text(), el.position());
 
+        // A history entry is fish's spelling of a Windows path (`C:\build`); put it back the way
+        // it would be typed on this platform.
+        #[cfg(windows)]
+        let new_token = if !new_token.contains('/') && new_token.as_char_slice().get(1) != Some(&':')
+        {
+            fish_sys::path::to_native(&new_token)
+        } else {
+            new_token
+        };
         self.replace_substring(elt, token_range, new_token);
     }
 
@@ -7073,6 +7082,16 @@ pub fn completion_apply_to_command_line(
         }
 
         if let Some(escape_flags) = escape_flags {
+            #[cfg(windows)]
+            let escaped = if contains_windows_path_separator(val_str) {
+                // A Windows path is full of backslashes, which the escape would turn into `\\`
+                // although fish reads a backslash as a plain separator in a path. Only escape the
+                // characters that are actually special here.
+                escape_windows_path(val_str)
+            } else {
+                escape_string(val_str, EscapeStringStyle::Script(escape_flags))
+            };
+            #[cfg(not(windows))]
             let escaped = escape_string(val_str, EscapeStringStyle::Script(escape_flags));
             sb.push_utfstr(&escaped);
             move_cursor += escaped.len();
@@ -7174,6 +7193,33 @@ fn reader_can_replace(s: &wstr, flags: CompleteFlags) -> bool {
     // Test characters that have a special meaning in any character position.
     !s.chars()
         .any(|c| matches!(c, '$' | '*' | '?' | '(' | '{' | '}' | ')'))
+}
+
+/// Whether `s` looks like a Windows path: `C:\...` or `C:/...`.
+#[cfg(windows)]
+fn contains_windows_path_separator(s: &wstr) -> bool {
+    let mut chars = s.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic()
+    ) && s.chars().any(|c| c == '\\' || c == '/')
+}
+
+/// Escape a Windows path for the command line without doubling its backslashes. fish reads `\` as a
+/// plain separator inside a path, so only the characters that mean something to the parser need an
+/// escape.
+#[cfg(windows)]
+fn escape_windows_path(s: &wstr) -> WString {
+    let mut out = WString::new();
+    for c in s.chars() {
+        if matches!(c, ' ' | '\t' | '\'' | '"' | '$' | '*' | '?' | '~' | '#' | '%' | '^'
+            | '(' | ')' | '[' | ']' | '{' | '}' | ';' | '&' | '|' | '<' | '>')
+        {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl<'a> Reader<'a> {

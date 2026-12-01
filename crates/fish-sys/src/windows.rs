@@ -270,6 +270,11 @@ fn std_handle(fd: i32) -> Option<HANDLE> {
         2 => STD_ERROR_HANDLE,
         _ => return None,
     };
+    self::std_handle_id(id)
+}
+
+/// Return the process's handle for a `STD_*_HANDLE` id, if it has one.
+fn std_handle_id(id: u32) -> Option<HANDLE> {
     let handle = unsafe { GetStdHandle(id) };
     // `NULL` means the process has no such standard handle; `INVALID_HANDLE_VALUE` means one was
     // given but is invalid. Both read as "not a descriptor".
@@ -995,6 +1000,33 @@ pub mod path {
     /// Translate a native path (`C:\foo`) to a fish path (`/c/foo`). Paths without a drive are
     /// returned unchanged.
     pub fn from_native(path: &wstr) -> WString {
+        let mut chars = path.chars();
+        let (Some(drive), Some(':')) = (chars.next(), chars.next()) else {
+            return path.to_owned();
+        };
+        if !drive.is_ascii_alphabetic() {
+            return path.to_owned();
+        }
+        let mut rest = path.slice_from(2);
+        while let Some(c) = rest.chars().next()
+            && (c == '\\' || c == '/')
+        {
+            rest = rest.slice_from(1);
+        }
+        let mut out = WString::from(format!("/{}", drive.to_ascii_lowercase()));
+        if !rest.is_empty() {
+            out.push('/');
+            for c in rest.chars() {
+                out.push(if c == '\\' { '/' } else { c });
+            }
+        }
+        out
+    }
+
+    /// Translate a native path written the way a user types it (`C:/foo`, `C:\foo`, `C:foo`, or
+    /// a mixed `C:\foo/bar`) to a fish path (`/c/foo`). Paths without a drive are returned
+    /// unchanged, so a relative path such as `dir/file` keeps its `/`.
+    pub fn from_windows_input(path: &wstr) -> WString {
         let mut chars = path.chars();
         let (Some(drive), Some(':')) = (chars.next(), chars.next()) else {
             return path.to_owned();

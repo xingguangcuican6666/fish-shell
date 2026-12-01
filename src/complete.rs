@@ -598,6 +598,38 @@ static COMPLETION_TOMBSTONES: LazyLock<Mutex<HashSet<WString>>> =
 type WrapperMap = HashMap<WString, Vec<WString>>;
 static WRAPPER_MAP: LazyLock<Mutex<WrapperMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Windows paths are spelled the native way when typed (`C:\Users`, `C:/Users`), while fish spells
+/// every path with a `/` and a lowercase drive (`/c/Users`). When completions for a translated
+/// token are turned back into text for the command line, undo that translation so what the user
+/// sees keeps matching what they typed.
+#[cfg(windows)]
+fn windows_completion_style(comp: &mut WString, token: &wstr) {
+    let separator = if token.contains('\\') { '\\' } else { '/' };
+    let mut chars = comp.chars();
+    let (Some('/'), Some(drive)) = (chars.next(), chars.next()) else {
+        return;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return;
+    }
+    let rest = comp.slice_from(2);
+    if separator == '/' && token.starts_with(L!("/")) {
+        // Already in fish's spelling and the user typed no backslashes; nothing to undo.
+        return;
+    }
+    let mut out = WString::new();
+    out.push(drive.to_ascii_uppercase());
+    out.push(':');
+    if separator == '\\' {
+        out.push('\\');
+    }
+    for c in rest.chars() {
+        out.push(if c == '/' { separator } else { c });
+    }
+    comp.clear();
+    comp.push_utfstr(&out);
+}
+
 /// Replace `WantsSuffix::Auto` appropriately depending on the suffix of the string.
 fn resolve_auto_space(comp: &wstr, wants_suffix: &mut WantsSuffix) {
     use WantsSuffix::*;
@@ -1757,6 +1789,22 @@ impl<'ctx, 'parser> Completer<'ctx, 'parser> {
         if self.ctx.check_cancel() {
             return;
         }
+        // Windows paths are typed as `C:/Users` or `C:Users`, whose colon is a drive marker, not
+        // an argument separator. Translate the token to fish's spelling (`/c/Users`) so that it is
+        // completed as one path instead of being split at the colon.
+        #[cfg(windows)]
+        let original_s = s;
+        #[cfg(windows)]
+        let mut is_translated = false;
+        #[cfg(windows)]
+        let translated_token = fish_sys::path::from_windows_input(s);
+        #[cfg(windows)]
+        let mut s = s;
+        #[cfg(windows)]
+        if translated_token != s {
+            is_translated = true;
+            s = &translated_token;
+        }
         let mut flags = self.completion_expand_flags();
         if !do_file {
             flags.skip_wildcards = true;
@@ -1820,6 +1868,16 @@ impl<'ctx, 'parser> Completer<'ctx, 'parser> {
                 flogf!(complete, "Error while expanding string '%s'", s);
             }
             Self::escape_opening_brackets(&mut self.completions[first_from_start..], s);
+            // Non-file completions are fish's own strings, so only a translated path token needs
+            // its completions spelled back the native way.
+            #[cfg(windows)]
+            if is_translated || !do_file {
+                for comp in &mut self.completions[first_from_start..] {
+                    if comp.replaces_token() {
+                        windows_completion_style(&mut comp.completion, original_s);
+                    }
+                }
+            }
         }
 
         let Some(sep_index) = sep_index else {
@@ -1843,9 +1901,24 @@ impl<'ctx, 'parser> Completer<'ctx, 'parser> {
         Self::escape_opening_brackets(&mut local_completions, s);
         // Any COMPLETE_REPLACES_TOKEN will also stomp the separator. We need to "repair" them by
         // inserting our separator and prefix.
-        let prefix_with_sep = s.as_char_slice()[..=sep_index].into();
+        #[cfg(windows)]
+        let prefix_source = if is_translated && s.as_char_slice()[sep_index] == '=' {
+            original_s
+        } else {
+            s
+        };
+        #[cfg(not(windows))]
+        let prefix_source = s;
+        let mut prefix_with_sep = WString::new();
+        prefix_with_sep.push_utfstr(prefix_source.slice_to(sep_index + 1));
         for comp in &mut local_completions {
-            comp.prepend_token_prefix(prefix_with_sep);
+            // The translated path is only fish's internal spelling; put the value back the way the
+            // user typed it before prepending the `key=` prefix, which matches that spelling.
+            #[cfg(windows)]
+            if is_translated && comp.replaces_token() {
+                windows_completion_style(&mut comp.completion, original_s);
+            }
+            comp.prepend_token_prefix(&prefix_with_sep);
             comp.r#match.from_separator = true;
         }
         _ = self.completions.extend(local_completions);
