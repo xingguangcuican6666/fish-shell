@@ -179,7 +179,13 @@ impl Pager {
         }
 
         // Compute the effective term width and term height, accounting for disclosure.
+        #[cfg(not(windows))]
         let term_width = self.available_term_width;
+        // Leave the last column alone. Writing into the very last cell of a row makes the terminal
+        // auto-wrap, and on the Windows console the cursor counting is then off for the rest of the
+        // frame, which shears the whole completion grid.
+        #[cfg(windows)]
+        let term_width = self.available_term_width.saturating_sub(1).max(1);
         let mut term_height = self.available_term_height
             // we always subtract 1 to make room for a comment row
                 - 1 - if self.search_field_shown { 1 } else { 0 };

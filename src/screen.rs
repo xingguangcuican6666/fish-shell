@@ -341,8 +341,17 @@ impl Screen {
 
         self.check_status();
 
+        // On Windows a repaint must reach the console in as few writes as possible. conhost and
+        // ConPTY add their own cursor-visibility escapes around *each* write, so a repaint split
+        // into many small writes flickers, and can even leave the typed text invisible until the
+        // next one. Outputter flushes whenever its buffer empties, so buffer the whole frame.
+        #[cfg(windows)]
+        self.outp.borrow_mut().begin_buffering();
+
         // Completely ignore impossibly small screens.
         if screen_width < 4 || screen_height == 0 {
+            #[cfg(windows)]
+            self.outp.borrow_mut().end_buffering();
             return;
         }
 
@@ -540,6 +549,9 @@ impl Screen {
         self.with_buffered_output(|zelf| {
             zelf.update(vars, &layout.left_prompt, &layout.right_prompt);
         });
+        // Matches the begin_buffering() above: this write is what actually reaches the console.
+        #[cfg(windows)]
+        self.outp.borrow_mut().end_buffering();
         self.save_status();
     }
 

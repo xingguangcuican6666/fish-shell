@@ -423,10 +423,11 @@ impl Outputter {
 
         use SgrTerminalCommand::{
             DefaultBackgroundColor, DefaultForegroundColor, DefaultUnderlineColor, EnterBoldMode,
-            EnterDimMode, EnterItalicsMode, EnterReverseMode, EnterStrikethroughMode,
-            EnterUnderlineMode, ExitItalicsMode, ExitReverseMode, ExitStrikethroughMode,
-            ExitUnderlineMode,
+            EnterDimMode, EnterReverseMode, EnterStrikethroughMode, EnterUnderlineMode,
+            ExitReverseMode, ExitStrikethroughMode, ExitUnderlineMode,
         };
+        #[cfg(not(windows))]
+        use SgrTerminalCommand::{EnterItalicsMode, ExitItalicsMode};
 
         let mut style_writer = self.style_writer();
 
@@ -538,6 +539,10 @@ impl Outputter {
                 }
             };
 
+        // The Windows console host and ConPTY do not render italics at all; the escape is accepted
+        // and dropped, so any text styled with `--italics` (notably pager descriptions) just looks
+        // plain next to the rest of the row.
+        #[cfg(not(windows))]
         apply_resettable_style(
             style.italics,
             &mut current_style.italics,
