@@ -77,6 +77,11 @@ function history --description "display or manipulate interactive command histor
                 set -l pager (__fish_anypager)
                 and isatty stdout
                 or set pager cat
+                # A fresh Windows install has neither `cat` nor a pager, and a failed shell command
+                # in a pipeline swallows the whole output. Print straight to the terminal instead.
+                if not type -q $pager[1]
+                    set pager
+                end
 
                 # If the user hasn't preconfigured less with the $LESS environment variable,
                 # we do so to have it behave like cat if output fits on one screen.
@@ -94,7 +99,11 @@ function history --description "display or manipulate interactive command histor
                     set color_opt --color=always
                 end
 
-                builtin history search $color_opt $search_mode $show_time $max_count $_flag_case_sensitive $_flag_reverse $_flag_null -- $argv | $pager
+                if set -q pager[1]
+                    builtin history search $color_opt $search_mode $show_time $max_count $_flag_case_sensitive $_flag_reverse $_flag_null -- $argv | $pager
+                else
+                    builtin history search $color_opt $search_mode $show_time $max_count $_flag_case_sensitive $_flag_reverse $_flag_null -- $argv
+                end
             else
                 builtin history search $color_opt $search_mode $show_time $max_count $_flag_case_sensitive $_flag_reverse $_flag_null -- $argv
             end
