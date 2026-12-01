@@ -689,12 +689,24 @@ pub fn dup_handle(handle: HANDLE) -> Result<HANDLE> {
 }
 
 /// Return the pseudo-fd that currently refers to `handle`, if any.
+///
+/// The standard handles are not in the table unless something redirected them, so they are matched
+/// against `GetStdHandle` as well; otherwise a caller holding the unmodified stdout handle would be
+/// told it is not a terminal, and a child spawned from fish would not be treated as a console
+/// process (running it with `CREATE_NO_WINDOW` detaches it from the console and costs it its output).
 pub fn fd_for_handle(handle: usize) -> Option<i32> {
-    FD_TABLE
+    if let Some(fd) = FD_TABLE
         .lock()
         .unwrap()
         .iter()
         .find_map(|(fd, entry)| (entry.handle == handle).then_some(*fd))
+    {
+        return Some(fd);
+    }
+    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .position(|id| unsafe { GetStdHandle(id) } as usize == handle)
+        .map(|i| i as i32)
 }
 
 fn handle_owned(handle: HANDLE) -> Option<std::fs::File> {
@@ -704,6 +716,12 @@ fn handle_owned(handle: HANDLE) -> Option<std::fs::File> {
     } else {
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
+}
+
+/// Return true if `handle` is a console (not a file or pipe) handle.
+fn is_console_handle(handle: HANDLE) -> bool {
+    let mut mode = 0u32;
+    unsafe { GetConsoleMode(handle, &mut mode) != 0 }
 }
 
 /// Return true if `fd` refers to a terminal.
@@ -1537,21 +1555,34 @@ pub fn spawn(options: SpawnOptions) -> Result<Child> {
     }
 
     // The handles we want the child to inherit, positioned as stdin/stdout/stderr.
+    //
+    // `STARTF_USESTDHANDLES` replaces *all three* standard handles, so a stream that was not
+    // redirected must be filled in from our own standard handles. Leaving it NULL instead gives the
+    // child no such stream at all: its output goes nowhere (and a console program such as `cmd` that
+    // reads stdin blocks forever). Only a deliberately closed stream stays NULL.
+    let child_stdin = options.stdin.or_else(|| std_handle_id(STD_INPUT_HANDLE));
+    let child_stdout = options.stdout.or_else(|| std_handle_id(STD_OUTPUT_HANDLE));
+    let child_stderr = options.stderr.or_else(|| std_handle_id(STD_ERROR_HANDLE));
     let mut std_handles: Vec<HANDLE> = Vec::new();
-    unsafe {
-        for handle in [options.stdin, options.stdout, options.stderr]
-            .into_iter()
-            .flatten()
-        {
-            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
-                return Err(if Error::last_os_error() == Error::Other {
-                    Error::Other
-                } else {
-                    Error::last_os_error()
-                });
+    // The console handles are conventionally not inheritable, and `SetHandleInformation` will not
+    // change that. (They are inherited anyway when both processes share a console.) Only mark the
+    // redirected handles inheritable; a failure here on a console handle is not an error.
+    for handle in [child_stdin, child_stdout, child_stderr]
+        .into_iter()
+        .flatten()
+    {
+        if !is_console_handle(handle) {
+            unsafe {
+                if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                    return Err(if Error::last_os_error() == Error::Other {
+                        Error::Other
+                    } else {
+                        Error::last_os_error()
+                    });
+                }
             }
-            std_handles.push(handle);
         }
+        std_handles.push(handle);
     }
     let _ = ERROR_INVALID_PARAMETER;
 
@@ -1567,9 +1598,9 @@ pub fn spawn(options: SpawnOptions) -> Result<Child> {
         flags |= EXTENDED_STARTUPINFO_PRESENT;
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags |= windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = options.stdin.unwrap_or(std::ptr::null_mut());
-        startup.StartupInfo.hStdOutput = options.stdout.unwrap_or(std::ptr::null_mut());
-        startup.StartupInfo.hStdError = options.stderr.unwrap_or(std::ptr::null_mut());
+        startup.StartupInfo.hStdInput = child_stdin.unwrap_or(std::ptr::null_mut());
+        startup.StartupInfo.hStdOutput = child_stdout.unwrap_or(std::ptr::null_mut());
+        startup.StartupInfo.hStdError = child_stderr.unwrap_or(std::ptr::null_mut());
         unsafe {
             if InitializeProcThreadAttributeList(attr_buf.as_mut_ptr().cast(), 1, 0, &mut attr_size)
                 == 0
